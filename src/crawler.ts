@@ -40,17 +40,40 @@ export class Robots {
 
   static parse(body: string): Robots {
     const r = new Robots();
-    let inOurGroup = false;
+    // A robots.txt group can name several agents on consecutive user-agent
+    // lines that share one rule block. Accumulate the group's agents and
+    // apply its rules if any of them is "*" or our own agent. The group
+    // ends at a blank line, or at a user-agent line that appears after
+    // rules have already started.
+    let agents = new Set<string>();
+    let rulesStarted = false;
+    const inOurGroup = () => agents.has("*") || agents.has("quarrybot");
     for (const line of body.split(/\r?\n/)) {
       const t = line.trim();
+      if (!t) {
+        agents = new Set();
+        rulesStarted = false;
+        continue;
+      }
+      if (t.startsWith("#")) continue;
       const ua = t.match(/^user-agent:\s*(.+)$/i);
       if (ua) {
-        const agent = ua[1].trim().toLowerCase();
-        inOurGroup = agent === "*" || agent === "quarrybot";
+        if (rulesStarted) {
+          agents = new Set();
+          rulesStarted = false;
+        }
+        agents.add(ua[1].trim().toLowerCase());
         continue;
       }
       const dis = t.match(/^disallow:\s*(\S*)$/i);
-      if (dis && inOurGroup && dis[1]) r.disallow.push(dis[1]);
+      if (dis) {
+        rulesStarted = true;
+        if (inOurGroup() && dis[1]) r.disallow.push(dis[1]);
+        continue;
+      }
+      // Any other directive (allow, crawl-delay, ...) also means the
+      // current group's rule block has started.
+      if (t.includes(":")) rulesStarted = true;
     }
     return r;
   }
@@ -62,7 +85,9 @@ export class Robots {
         signal: AbortSignal.timeout(10000),
       });
       if (!res.ok) return new Robots(); // no robots file: everything allowed
-      return Robots.parse(await res.text());
+      const body = await readBodyCapped(res, MAX_ROBOTS_BYTES);
+      if (body === null) return new Robots(); // oversized robots file: ignore it
+      return Robots.parse(body);
     } catch {
       return new Robots(); // unreachable robots file: proceed, delays still apply
     }
@@ -72,6 +97,42 @@ export class Robots {
     const path = new URL(url).pathname;
     return !this.disallow.some((d) => path.startsWith(d));
   }
+}
+
+// Hard byte caps, enforced while streaming so an oversized body is aborted
+// instead of fully buffered in memory first.
+export const MAX_PAGE_BYTES = 3_000_000;
+export const MAX_ROBOTS_BYTES = 512_000; // robots.txt files are tiny; 512 KB is generous
+
+// Read a response body with a hard byte cap. Returns null when the body is
+// over the cap (including when the content-length header already proves it).
+export async function readBodyCapped(res: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let out = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      out += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  out += decoder.decode();
+  return out;
 }
 
 export interface Source {
@@ -84,7 +145,7 @@ export interface Source {
 export interface CrawlHooks {
   alreadyHave?: Set<string>; // URLs from a previous run to skip (resume)
   onPage?: (page: CrawledPage) => void;
-  onProgress?: (source: string, fetched: number, queued: number) => void;
+  onProgress?: (source: string, fetched: number, queued: number, attempts: number) => void;
 }
 
 const SKIP_EXT = /\.(png|jpe?g|svg|gif|webp|ico|pdf|zip|tar|gz|mp4|webm|css|js|json|xml)$/i;
@@ -104,31 +165,71 @@ export async function crawlSource(
   const seen = new Set<string>([seed]);
   const queue: string[] = [seed];
   let fetched = 0;
+  // Every fetch attempt counts toward the maxPages budget, not only
+  // successful pages: stubs, error responses and failed fetches all
+  // increment attempts, and the worker loop stops at the budget.
+  let attempts = 0;
   let lastStart = 0;
 
   async function fetchOne(url: string): Promise<void> {
+    attempts++;
     const wait = Math.max(0, lastStart + delayMs - Date.now());
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     lastStart = Date.now();
 
     let html: string | null = null;
     let finalUrl = url;
+
+    // Fetch with redirects followed manually: every hop is revalidated
+    // against the source allowlist prefix, so a redirect can never pull
+    // content from outside the allowed tree. Returns null for a definitive
+    // skip (bad status, bad redirect target, wrong type, oversized body);
+    // network errors throw so the caller can retry them once.
+    const MAX_REDIRECT_HOPS = 5;
+    async function fetchValidated(
+      start: string,
+    ): Promise<{ body: string; finalUrl: string } | null> {
+      let current = start;
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+        const res = await fetch(current, {
+          headers: { "user-agent": USER_AGENT },
+          signal: AbortSignal.timeout(20000),
+          redirect: "manual",
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get("location");
+          await res.body?.cancel().catch(() => {});
+          if (!location || hop === MAX_REDIRECT_HOPS) return null;
+          let next: string | null;
+          try {
+            next = normalizeUrl(new URL(location, current).toString());
+          } catch {
+            return null;
+          }
+          // normalizeUrl already restricts to http/https; the target must
+          // also still live under the allowed prefix.
+          if (!next || !next.startsWith(source.allowedPrefix)) return null;
+          current = next;
+          continue;
+        }
+        if (!res.ok) return null;
+        const type = res.headers.get("content-type") ?? "";
+        if (!type.includes("text/html")) return null;
+        const body = await readBodyCapped(res, MAX_PAGE_BYTES);
+        if (body === null) return null; // over the size cap
+        return { body, finalUrl: current };
+      }
+      return null;
+    }
+
     // One retry on a transient failure: a single dropped seed fetch would
     // otherwise silently zero out a whole source.
     for (let attempt = 0; attempt < 2 && html === null; attempt++) {
       try {
-        const res = await fetch(url, {
-          headers: { "user-agent": USER_AGENT },
-          signal: AbortSignal.timeout(20000),
-          redirect: "follow",
-        });
-        if (!res.ok) return;
-        const type = res.headers.get("content-type") ?? "";
-        if (!type.includes("text/html")) return;
-        const body = await res.text();
-        if (body.length > 3_000_000) return;
-        html = body;
-        finalUrl = res.url || url;
+        const result = await fetchValidated(url);
+        if (result === null) return;
+        html = result.body;
+        finalUrl = result.finalUrl;
       } catch {
         if (attempt === 1) return;
         await new Promise((r) => setTimeout(r, 1000));
@@ -139,17 +240,30 @@ export async function crawlSource(
     // Links resolve against the FINAL url (after redirects, trailing slash
     // intact) — resolving "assert.html" against the normalised ".../api"
     // would drop the last segment and leave the docs tree entirely.
-    const { title, headings, text, links } = extractPage(html, finalUrl);
+    // Extraction is guarded: one malformed page must be skipped, never
+    // abort the whole crawl.
+    let extracted;
+    try {
+      extracted = extractPage(html, finalUrl);
+    } catch {
+      return;
+    }
+    const { title, headings, text, links } = extracted;
     if (text.length < 200) return; // a stub or redirect shell, not a document
     fetched++;
     // On a resumed run, pages already stored are traversed for their links
-    // but not stored twice.
-    if (!hooks.alreadyHave?.has(url)) {
-      hooks.onPage?.({ url, source: source.name, title, headings, text });
+    // but not stored twice. Pages are stored under their final validated
+    // URL (after any redirects), not the originally queued one.
+    if (!hooks.alreadyHave?.has(finalUrl)) {
+      hooks.onPage?.({ url: finalUrl, source: source.name, title, headings, text });
     }
-    hooks.onProgress?.(source.name, fetched, queue.length);
+    hooks.onProgress?.(source.name, fetched, queue.length, attempts);
 
     for (const link of links) {
+      // Bound queue and seen growth to the budget: once maxPages distinct
+      // URLs are known, no further links are enqueued, because the
+      // attempts budget could never fetch them anyway.
+      if (seen.size >= source.maxPages) break;
       const n = normalizeUrl(link);
       if (!n || seen.has(n)) continue;
       if (!n.startsWith(source.allowedPrefix)) continue;
@@ -163,7 +277,7 @@ export async function crawlSource(
   // Small worker pool sharing the queue; the per-host start delay above is
   // enforced across all workers, so politeness holds under concurrency.
   async function worker(): Promise<void> {
-    while (queue.length > 0 && fetched < source.maxPages) {
+    while (queue.length > 0 && fetched < source.maxPages && attempts < source.maxPages) {
       const url = queue.shift()!;
       if (hooks.alreadyHave?.has(url)) {
         // already stored from a previous run: still expand its links cheaply
