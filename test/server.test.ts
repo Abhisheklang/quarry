@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -23,7 +23,7 @@ writeFileSync(
         len: 6,
       },
     ],
-    postings: { promise: [[0, [0]]] },
+    postings: { promis: [[0, [0]]] }, // queries stem "promise" to "promis"
     avgLen: 6,
     sources: { test: 1 },
   }),
@@ -78,11 +78,84 @@ for (const path of ["/", "/search?q=promise", "/dashboard", "/api/search?q=promi
   });
 }
 
+test("/api/search honours the offset parameter (U1)", async () => {
+  const first = await fetch(`http://127.0.0.1:${HEADERS_PORT}/api/search?q=promise&limit=1&offset=0`);
+  const firstBody = JSON.parse(await first.text());
+  assert.equal(firstBody.total, 1);
+  assert.equal(firstBody.results.length, 1);
+  const past = await fetch(`http://127.0.0.1:${HEADERS_PORT}/api/search?q=promise&limit=1&offset=1`);
+  const pastBody = JSON.parse(await past.text());
+  assert.equal(pastBody.total, 1);
+  assert.equal(pastBody.results.length, 0);
+});
+
+test("page furniture: footer everywhere, required input, safe shortcut, mobile dashlink (U3, U4, U5, U7)", async () => {
+  for (const path of ["/", "/search?q=promise", "/dashboard"]) {
+    const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}${path}`);
+    const html = await res.text();
+    assert.ok(html.includes("https://github.com/Abhisheklang"), `${path} must carry the GitHub link`);
+    assert.ok(html.includes("<footer>"), `${path} must have a footer`);
+    assert.ok(!html.includes(".dashlink{display:none}"), "dashboard link must not vanish on small screens (U3)");
+    assert.ok(html.includes("e.ctrlKey"), "the / shortcut must ignore modified keypresses (U4)");
+    assert.ok(html.includes("SELECT|BUTTON|A"), "the / shortcut must not steal keys from interactive elements (U4)");
+  }
+  const home = await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/`)).text();
+  assert.ok(home.includes("required"), "the home search input must be required so an empty search stays put (U5)");
+});
+
+test("pages ship a dark color scheme driven by CSS variables (U2)", async () => {
+  const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/`);
+  const html = await res.text();
+  assert.ok(html.includes("@media (prefers-color-scheme:dark)"), "dark scheme block missing");
+  assert.ok(html.includes("--link:"), "result link color must come from a variable");
+  assert.ok(!html.includes(".result h3 a{color:#1e3a8a"), "hardcoded light link color still present");
+  assert.ok(!html.includes(".result p{margin:0;color:#44403c"), "hardcoded light snippet color still present");
+});
+
+test("asset routes serve the exact asset bytes (R6)", async () => {
+  const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/assets/logo.png`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "image/png");
+  const served = Buffer.from(await res.arrayBuffer());
+  const onDisk = readFileSync(new URL("../assets/logo.png", import.meta.url).pathname);
+  assert.ok(served.equals(onDisk), "served logo must equal the file on disk");
+});
+
+test("/api/stats returns indexSizeMb as a number (K7)", async () => {
+  const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/api/stats`);
+  const body = JSON.parse(await res.text());
+  assert.equal(typeof body.indexSizeMb, "number");
+  assert.equal(typeof body.documents, "number");
+});
+
+test("non-GET methods are rejected with 405 (SEC4)", async () => {
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/`, { method });
+    assert.equal(res.status, 405, `${method} / should be 405`);
+    assert.equal(res.headers.get("allow"), "GET, HEAD");
+    await res.text();
+  }
+  const head = await fetch(`http://127.0.0.1:${HEADERS_PORT}/`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+});
+
 test("security headers present on a 404 response", async () => {
   const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/no-such-page`);
   assert.equal(res.status, 404);
   assertSecurityHeaders(res);
   await res.text();
+});
+
+test("an invalid PORT exits with a clear message instead of a NaN banner (K9)", () => {
+  const result = spawnSync(process.execPath, ["src/server.ts"], {
+    cwd: new URL("..", import.meta.url).pathname,
+    env: { ...process.env, PORT: "abc", QUARRY_INDEX: INDEX },
+    encoding: "utf-8",
+    timeout: 30000,
+  });
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes('Invalid PORT "abc"'), `stderr: ${result.stderr}`);
+  assert.ok(!result.stderr.includes("NaN"), `stderr must not claim a NaN port: ${result.stderr}`);
 });
 
 test("normal-rate API requests pass and a burst beyond the limit gets 429", async () => {

@@ -162,6 +162,115 @@ test("crawlSource bounds total fetches at maxPages when pages return 404 (S2)", 
   }
 });
 
+test("crawlSource does not follow a redirect into a robots-disallowed path (SEC1)", async () => {
+  const requested: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nDisallow: /docs/secret/\n", { status: 200 });
+    }
+    if (url === "https://example.com/docs/secret/page") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(null, { status: 302, headers: { location: "/docs/secret/page" } });
+  }) as typeof fetch;
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    assert.equal(fetched, 0);
+    assert.equal(pages.length, 0);
+    assert.ok(
+      !requested.includes("https://example.com/docs/secret/page"),
+      "the disallowed redirect target must never be fetched",
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("crawlSource stores a redirect target only once when two URLs alias to it (K6)", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p><a href="/docs/a">a</a><a href="/docs/b">b</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    if (url === "https://example.com/docs/final") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(null, { status: 302, headers: { location: "/docs/final" } });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    assert.equal(fetched, 2); // the hub plus the shared final page, once
+    assert.equal(pages.length, 2);
+    assert.equal(pages.filter((p) => p.url === "https://example.com/docs/final").length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("crawlSource worker pool fetches concurrently, not serially (K1)", async () => {
+  // Every page fetch takes 60 ms; the seed links to 4 leaves. A working
+  // pool of 2 must overlap fetches (max in flight >= 2); the old pool
+  // exited on the empty seed queue and never exceeded 1.
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 60));
+    inFlight--;
+    if (url === "https://example.com/docs") {
+      const links = [1, 2, 3, 4].map((i) => `<a href="/docs/leaf${i}">l${i}</a>`).join("");
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p>${links}</main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    const fetched = await crawlSource(DOC_SOURCE, {}, { delayMs: 0, concurrency: 2 });
+    assert.equal(fetched, 5);
+    assert.ok(maxInFlight >= 2, `expected concurrent fetches, max in flight was ${maxInFlight}`);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("crawlSource logs the URL and cause when a fetch keeps failing (V3)", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    throw new Error("connection refused");
+  }) as typeof fetch;
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  };
+  try {
+    const fetched = await crawlSource(DOC_SOURCE, {}, { delayMs: 0 });
+    assert.equal(fetched, 0);
+    assert.ok(
+      errors.some((line) => line.includes("https://example.com/docs") && line.includes("connection refused")),
+      `expected a logged failure naming the URL and cause, got: ${errors.join(" | ")}`,
+    );
+  } finally {
+    globalThis.fetch = original;
+    console.error = originalError;
+  }
+});
+
 test("crawlSource stores a direct 200 response under its own URL", async () => {
   const restore = stubFetch(
     () => new Response(DOC_HTML, { headers: { "content-type": "text/html" } }),

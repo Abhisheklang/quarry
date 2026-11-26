@@ -33,10 +33,27 @@ export function normalizeUrl(raw: string): string | null {
   }
 }
 
-// Minimal robots.txt evaluation: rules from the "*" group plus a group
-// naming our own agent when present. Prefix matching on Disallow paths.
+// Robots.txt evaluation: rules from the "*" group plus a group naming
+// our own agent when present. Patterns follow RFC 9309: "*" matches any
+// sequence, a trailing "$" anchors the match to the end of the path, and
+// when several rules match, the longest pattern wins (ties go to Allow).
+function robotsPatternMatches(pattern: string, path: string): boolean {
+  let p = pattern;
+  let anchored = false;
+  if (p.endsWith("$")) {
+    anchored = true;
+    p = p.slice(0, -1);
+  }
+  const source = p
+    .split("*")
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(".*");
+  return new RegExp(`^${source}${anchored ? "$" : ""}`).test(path);
+}
+
 export class Robots {
   private disallow: string[] = [];
+  private allow: string[] = [];
 
   static parse(body: string): Robots {
     const r = new Robots();
@@ -49,13 +66,18 @@ export class Robots {
     let rulesStarted = false;
     const inOurGroup = () => agents.has("*") || agents.has("quarrybot");
     for (const line of body.split(/\r?\n/)) {
-      const t = line.trim();
+      let t = line.trim();
       if (!t) {
         agents = new Set();
         rulesStarted = false;
         continue;
       }
       if (t.startsWith("#")) continue;
+      // A trailing comment ("Disallow: /private/ # keep out") is not part
+      // of the rule value; strip it before matching.
+      const hash = t.indexOf("#");
+      if (hash >= 0) t = t.slice(0, hash).trim();
+      if (!t) continue;
       const ua = t.match(/^user-agent:\s*(.+)$/i);
       if (ua) {
         if (rulesStarted) {
@@ -65,10 +87,16 @@ export class Robots {
         agents.add(ua[1].trim().toLowerCase());
         continue;
       }
-      const dis = t.match(/^disallow:\s*(\S*)$/i);
+      const dis = t.match(/^disallow:\s*(\S+)/i);
       if (dis) {
         rulesStarted = true;
         if (inOurGroup() && dis[1]) r.disallow.push(dis[1]);
+        continue;
+      }
+      const allow = t.match(/^allow:\s*(\S+)/i);
+      if (allow) {
+        rulesStarted = true;
+        if (inOurGroup() && allow[1]) r.allow.push(allow[1]);
         continue;
       }
       // Any other directive (allow, crawl-delay, ...) also means the
@@ -95,7 +123,17 @@ export class Robots {
 
   allows(url: string): boolean {
     const path = new URL(url).pathname;
-    return !this.disallow.some((d) => path.startsWith(d));
+    let longestDisallow = -1;
+    let longestAllow = -1;
+    for (const d of this.disallow) {
+      if (robotsPatternMatches(d, path)) longestDisallow = Math.max(longestDisallow, d.length);
+    }
+    for (const a of this.allow) {
+      if (robotsPatternMatches(a, path)) longestAllow = Math.max(longestAllow, a.length);
+    }
+    if (longestDisallow < 0) return true;
+    // Longest matching pattern wins; on a tie the Allow rule wins.
+    return longestAllow >= longestDisallow;
   }
 }
 
@@ -163,6 +201,9 @@ export async function crawlSource(
   const robots = await Robots.load(origin);
 
   const seen = new Set<string>([seed]);
+  // Final (post-redirect) URLs already stored in this crawl: two queued
+  // URLs can redirect to the same page, and only the first may count.
+  const storedFinals = new Set<string>();
   const queue: string[] = [seed];
   let fetched = 0;
   // Every fetch attempt counts toward the maxPages budget, not only
@@ -191,6 +232,10 @@ export async function crawlSource(
     ): Promise<{ body: string; finalUrl: string } | null> {
       let current = start;
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+        // Every hop is re-checked against robots.txt, not just the
+        // originally queued URL: a redirect into a disallowed path must
+        // not be fetched either.
+        if (!robots.allows(current)) return null;
         const res = await fetch(current, {
           headers: { "user-agent": USER_AGENT },
           signal: AbortSignal.timeout(20000),
@@ -230,8 +275,15 @@ export async function crawlSource(
         if (result === null) return;
         html = result.body;
         finalUrl = result.finalUrl;
-      } catch {
-        if (attempt === 1) return;
+      } catch (e) {
+        if (attempt === 1) {
+          // A failure the retry could not fix must be diagnosable: log
+          // the URL and the cause instead of vanishing into a count.
+          console.error(
+            `crawl: fetch failed for ${url}: ${e instanceof Error ? e.message : String(e)}`,
+          );
+          return;
+        }
         await new Promise((r) => setTimeout(r, 1000));
       }
     }
@@ -245,11 +297,19 @@ export async function crawlSource(
     let extracted;
     try {
       extracted = extractPage(html, finalUrl);
-    } catch {
+    } catch (e) {
+      console.error(
+        `crawl: extraction failed for ${finalUrl}: ${e instanceof Error ? e.message : String(e)}`,
+      );
       return;
     }
     const { title, headings, text, links } = extracted;
     if (text.length < 200) return; // a stub or redirect shell, not a document
+    // Redirect aliasing: another queued URL already landed on this final
+    // URL in this crawl. Do not count or store the same page twice.
+    if (storedFinals.has(finalUrl)) return;
+    storedFinals.add(finalUrl);
+    seen.add(finalUrl);
     fetched++;
     // On a resumed run, pages already stored are traversed for their links
     // but not stored twice. Pages are stored under their final validated
@@ -269,22 +329,37 @@ export async function crawlSource(
       if (!n.startsWith(source.allowedPrefix)) continue;
       if (SKIP_EXT.test(new URL(n).pathname)) continue;
       seen.add(n);
-      if (!hooks.alreadyHave?.has(n)) queue.push(n);
-      else queue.push(n); // still traverse through it to reach deeper pages
+      // Enqueued either way: pages already stored are still traversed so
+      // the crawl can reach deeper pages through them.
+      queue.push(n);
     }
   }
 
   // Small worker pool sharing the queue; the per-host start delay above is
   // enforced across all workers, so politeness holds under concurrency.
+  // A worker that finds the queue momentarily empty waits while a sibling
+  // fetch is still in flight, because that fetch may enqueue more links.
+  // It exits only when the queue is empty AND nothing is in flight (so no
+  // new links can arrive), or when the page budget is spent. Pages already
+  // stored from a previous run are still fetched to expand their links;
+  // fetchOne skips storing them again.
+  let inFlight = 0;
   async function worker(): Promise<void> {
-    while (queue.length > 0 && fetched < source.maxPages && attempts < source.maxPages) {
-      const url = queue.shift()!;
-      if (hooks.alreadyHave?.has(url)) {
-        // already stored from a previous run: still expand its links cheaply
-        // by fetching — correctness of coverage beats saving one request.
+    for (;;) {
+      if (attempts >= source.maxPages || fetched >= source.maxPages) return;
+      const url = queue.shift();
+      if (url === undefined) {
+        if (inFlight === 0) return;
+        await new Promise((r) => setTimeout(r, 5));
+        continue;
       }
       if (!robots.allows(url)) continue;
-      await fetchOne(url);
+      inFlight++;
+      try {
+        await fetchOne(url);
+      } finally {
+        inFlight--;
+      }
     }
   }
 

@@ -129,6 +129,11 @@ function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
   const start = Math.max(0, at - 70);
   const end = Math.min(doc.text.length, at + 140);
   let snippet = doc.text.slice(start, end).trim();
+  // Neutralize ** pairs that are literally in the page text (markdown
+  // documentation is full of them): a zero-width space between the two
+  // asterisks keeps them from pairing up with the genuine match markers
+  // added below and rendering as highlights.
+  snippet = snippet.replace(/\*\*/g, "*\u200b*");
   for (const term of queryTerms) {
     snippet = snippet.replace(
       new RegExp(`([a-z0-9]*${term}[a-z0-9]*)`, "gi"),
@@ -141,10 +146,11 @@ function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
 export function search(
   index: Index,
   query: string,
-  opts: { limit?: number; source?: string } = {},
+  opts: { limit?: number; offset?: number; source?: string } = {},
 ): SearchOutcome {
   const started = performance.now();
   const limit = opts.limit ?? 10;
+  const offset = Math.max(0, opts.offset ?? 0);
   const terms = [...new Set(tokenize(query))];
   if (terms.length === 0) {
     return { total: 0, timeMs: 0, results: [] };
@@ -171,7 +177,7 @@ export function search(
   }
 
   const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1]);
-  const results = ranked.slice(0, limit).map(([docId, score]) => {
+  const results = ranked.slice(offset, offset + limit).map(([docId, score]) => {
     const doc = index.docs[docId];
     return {
       url: doc.url,

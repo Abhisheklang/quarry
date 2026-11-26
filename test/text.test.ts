@@ -17,6 +17,13 @@ test("tokenize lowercases, stems and drops stopwords", () => {
   assert.ok(!tokens.includes("do"));
 });
 
+test("tokenize keeps C++ and C# as searchable terms (K3)", () => {
+  assert.ok(tokenize("C++").includes("cpp"));
+  assert.ok(tokenize("C#").includes("csharp"));
+  assert.ok(tokenize("How does C++ work").includes("cpp"));
+  assert.ok(tokenize("C# generics").includes("csharp"));
+});
+
 test("extractPage finds unquoted hrefs (Node.js docs style)", () => {
   const html = `<html><head><title>Index</title></head><body><main>
   <a class=nav-assert href=assert.html>Assertion testing</a>
@@ -35,6 +42,20 @@ test("decodeEntities leaves out-of-range code points untouched instead of throwi
   // Valid entities still decode, including the maximum valid code point.
   assert.equal(decodeEntities("&#65;&#x42;"), "AB");
   assert.equal(decodeEntities("&#1114111;"), String.fromCodePoint(0x10ffff));
+});
+
+test("decodeEntities decodes common named entities (K4)", () => {
+  assert.equal(
+    decodeEntities("Tom &amp; Jerry &mdash; &copy; 2026 &rsquo;til &hellip;"),
+    "Tom & Jerry — © 2026 ’til …",
+  );
+  assert.equal(decodeEntities("&ldquo;quoted&rdquo; &ndash; &trade;"), "“quoted” – ™");
+});
+
+test("decodeEntities never double-decodes (K5)", () => {
+  assert.equal(decodeEntities("&#38;lt; should stay literal &lt;"), "&lt; should stay literal <");
+  assert.equal(decodeEntities("&amp;lt;"), "&lt;");
+  assert.equal(decodeEntities("&#38;#60;"), "&#60;");
 });
 
 test("extractPage survives a page containing an out-of-range entity", () => {

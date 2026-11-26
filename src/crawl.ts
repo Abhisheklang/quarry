@@ -3,8 +3,9 @@
 // interrupted crawl keeps what it already collected).
 //
 //   node src/crawl.ts [sourceName ...]   (default: all sources)
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { crawlSource, type Source } from "./crawler.ts";
+import { readPagesJsonl } from "./pages-file.ts";
 
 // The frozen corpus (decided 2026-11-16): developer documentation only.
 export const SOURCES: Source[] = [
@@ -39,20 +40,20 @@ const OUT = new URL("../data/pages.jsonl", import.meta.url).pathname;
 async function main(): Promise<void> {
   mkdirSync(new URL("../data", import.meta.url).pathname, { recursive: true });
   const only = process.argv.slice(2);
+  const unknown = only.filter((name) => !SOURCES.some((s) => s.name === name));
+  if (unknown.length) {
+    console.error(
+      `unknown source name(s): ${unknown.join(", ")}. Known sources: ${SOURCES.map((s) => s.name).join(", ")}`,
+    );
+    process.exit(1);
+  }
   const sources = only.length
     ? SOURCES.filter((s) => only.includes(s.name))
     : SOURCES;
 
   const alreadyHave = new Set<string>();
   if (existsSync(OUT)) {
-    for (const line of readFileSync(OUT, "utf-8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        alreadyHave.add(JSON.parse(line).url);
-      } catch {
-        // torn last line from an interrupted run — ignore it
-      }
-    }
+    for (const page of readPagesJsonl(OUT)) alreadyHave.add(page.url);
     console.log(`resume: ${alreadyHave.size} pages already stored`);
   }
 
