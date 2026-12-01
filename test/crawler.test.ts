@@ -1,6 +1,33 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readBodyCapped, crawlSource, type CrawledPage, type Source } from "../src/crawler.ts";
+import {
+  readBodyCapped,
+  crawlSource,
+  withinAllowedPrefix,
+  type CrawledPage,
+  type Source,
+} from "../src/crawler.ts";
+
+test("withinAllowedPrefix requires a path boundary after a slash-less prefix", () => {
+  const prefix = "https://developer.mozilla.org/en-US/docs/Web";
+  assert.equal(withinAllowedPrefix("https://developer.mozilla.org/en-US/docs/Web", prefix), true);
+  assert.equal(
+    withinAllowedPrefix("https://developer.mozilla.org/en-US/docs/Web/JavaScript", prefix),
+    true,
+  );
+  // Sibling trees share the string prefix but are outside the scope.
+  assert.equal(
+    withinAllowedPrefix("https://developer.mozilla.org/en-US/docs/WebAssembly/Concepts", prefix),
+    false,
+  );
+  assert.equal(
+    withinAllowedPrefix("https://developer.mozilla.org/en-US/docs/WebGL/Concepts", prefix),
+    false,
+  );
+  // A trailing-slash prefix behaves as a plain prefix, as before.
+  assert.equal(withinAllowedPrefix("https://example.com/docs/a", "https://example.com/docs/"), true);
+  assert.equal(withinAllowedPrefix("https://example.com/other", "https://example.com/docs/"), false);
+});
 
 test("readBodyCapped returns a small body in full", async () => {
   const res = new Response("hello world");
@@ -268,6 +295,44 @@ test("crawlSource logs the URL and cause when a fetch keeps failing (V3)", async
   } finally {
     globalThis.fetch = original;
     console.error = originalError;
+  }
+});
+
+test("crawlSource resolves relative links against the seed directory, not the slash-less normalised seed (K2)", async () => {
+  const pageWith = (links: string[]) =>
+    `<html><head><title>Doc</title></head><body><main><p>${"Documentation text that is comfortably over the stub threshold. ".repeat(6)}</p>${links.map((l) => `<a href="${l}">x</a>`).join("")}</main></body></html>`;
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(pageWith(["assert.html", "sub/"]), {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/docs/assert.html") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    if (url === "https://example.com/docs/sub") {
+      return new Response(pageWith(["leaf.html"]), {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (url === "https://example.com/docs/sub/leaf.html") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    return new Response("nope", { status: 404 });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    const urls = pages.map((p) => p.url).sort();
+    assert.equal(fetched, 4);
+    assert.deepEqual(urls, [
+      "https://example.com/docs",
+      "https://example.com/docs/assert.html",
+      "https://example.com/docs/sub",
+      "https://example.com/docs/sub/leaf.html",
+    ]);
+  } finally {
+    restore();
   }
 });
 

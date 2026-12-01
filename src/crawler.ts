@@ -14,6 +14,30 @@ export interface CrawledPage {
 export const USER_AGENT =
   "QuarryBot/1.0 (from-scratch search engine; respects robots.txt)";
 
+// The base a page's relative links resolve against (K2). Normalisation
+// strips the trailing slash from directory URLs (".../api/" becomes
+// ".../api"), and resolving "assert.html" against the slash-less form
+// drops the last segment and leaves the docs tree. So link resolution
+// uses the raw, pre-normalisation URL: a path already ending in "/" is
+// its own directory base; a slash-less path whose last segment carries
+// no file extension is a directory served without its slash, so the
+// slash goes back on; a file path stays as-is and URL resolution drops
+// its last segment as usual.
+export function linkBase(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.pathname.endsWith("/")) return u.toString();
+    const last = u.pathname.slice(u.pathname.lastIndexOf("/") + 1);
+    if (!last.includes(".")) {
+      u.pathname += "/";
+      return u.toString();
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function normalizeUrl(raw: string): string | null {
   try {
     const u = new URL(raw);
@@ -33,10 +57,38 @@ export function normalizeUrl(raw: string): string | null {
   }
 }
 
-// Robots.txt evaluation: rules from the "*" group plus a group naming
-// our own agent when present. Patterns follow RFC 9309: "*" matches any
-// sequence, a trailing "$" anchors the match to the end of the path, and
-// when several rules match, the longest pattern wins (ties go to Allow).
+// Robots.txt evaluation: RFC 9309 section 2.2.1 group specificity - when
+// a group names our own agent, that group's rules govern and the "*"
+// group is ignored; the "*" group applies only when no group matches our
+// token (Q-ADV-2). Patterns follow RFC 9309: "*" matches any sequence, a
+// trailing "$" anchors the match to the end of the path, and when several
+// rules match, the longest pattern wins (ties go to Allow).
+// RFC 9309 section 2.2.2: before comparison, octets outside ASCII in a
+// rule pattern must be percent-encoded (the URL side already is, because
+// URL pathname and search are serialised percent-encoded). Existing
+// percent escapes in the pattern are normalised to uppercase hex so a
+// pattern written as /caf%c3%a9/ and one written as /café/ both compare
+// equal against /caf%C3%A9/ (Q-ADV-4).
+function encodeRobotsPattern(pattern: string): string {
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern.charAt(i);
+    if (ch === "%" && /^[0-9a-fA-F]{2}$/.test(pattern.slice(i + 1, i + 3))) {
+      out += "%" + pattern.slice(i + 1, i + 3).toUpperCase();
+      i += 2;
+      continue;
+    }
+    if (ch.charCodeAt(0) > 0x7f) {
+      for (const byte of new TextEncoder().encode(ch)) {
+        out += "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function robotsPatternMatches(pattern: string, path: string): boolean {
   let p = pattern;
   let anchored = false;
@@ -44,32 +96,76 @@ function robotsPatternMatches(pattern: string, path: string): boolean {
     anchored = true;
     p = p.slice(0, -1);
   }
-  const source = p
-    .split("*")
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(`^${source}${anchored ? "$" : ""}`).test(path);
+  // An unanchored pattern matches a prefix of the path, which is the
+  // same as matching the whole path with an implicit trailing "*".
+  if (!anchored) p += "*";
+  // Hand-rolled wildcard match, not a RegExp: the pattern comes from a
+  // remote robots.txt and can carry dozens of "*" wildcards, and the
+  // equivalent regex backtracks exponentially on a long non-matching
+  // path, hanging the crawl on one hostile or careless file. This
+  // greedy matcher is polynomial: every retry advances the position
+  // the most recent "*" has consumed up to.
+  let pi = 0;
+  let ti = 0;
+  let starP = -1;
+  let starT = -1;
+  while (ti < path.length) {
+    if (pi < p.length && p[pi] === "*") {
+      starP = pi++;
+      starT = ti;
+    } else if (pi < p.length && p[pi] === path[ti]) {
+      pi++;
+      ti++;
+    } else if (starP >= 0) {
+      pi = starP + 1;
+      ti = ++starT;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
 }
 
 export class Robots {
   private disallow: string[] = [];
   private allow: string[] = [];
 
-  static parse(body: string): Robots {
+  // A robots set that disallows every path: the pattern "/" prefix-matches
+  // all paths, so allows() returns false for everything.
+  static disallowAll(): Robots {
     const r = new Robots();
-    // A robots.txt group can name several agents on consecutive user-agent
-    // lines that share one rule block. Accumulate the group's agents and
-    // apply its rules if any of them is "*" or our own agent. The group
-    // ends at a blank line, or at a user-agent line that appears after
-    // rules have already started.
+    r.disallow.push("/");
+    return r;
+  }
+
+  static parse(body: string): Robots {
+    // Parse into groups first: a group can name several agents on
+    // consecutive user-agent lines that share one rule block, and it ends
+    // at a blank line or at a user-agent line that appears after rules
+    // have already started. Group selection happens after the whole file
+    // is read, because specificity (Q-ADV-2) is a whole-file decision.
+    interface Group {
+      agents: Set<string>;
+      disallow: string[];
+      allow: string[];
+    }
+    const groups: Group[] = [];
     let agents = new Set<string>();
+    let disallow: string[] = [];
+    let allow: string[] = [];
     let rulesStarted = false;
-    const inOurGroup = () => agents.has("*") || agents.has("quarrybot");
+    const flush = () => {
+      if (agents.size > 0) groups.push({ agents, disallow, allow });
+      agents = new Set();
+      disallow = [];
+      allow = [];
+      rulesStarted = false;
+    };
     for (const line of body.split(/\r?\n/)) {
       let t = line.trim();
       if (!t) {
-        agents = new Set();
-        rulesStarted = false;
+        flush();
         continue;
       }
       if (t.startsWith("#")) continue;
@@ -80,10 +176,7 @@ export class Robots {
       if (!t) continue;
       const ua = t.match(/^user-agent:\s*(.+)$/i);
       if (ua) {
-        if (rulesStarted) {
-          agents = new Set();
-          rulesStarted = false;
-        }
+        if (rulesStarted) flush();
         const agent = ua[1];
         if (agent) agents.add(agent.trim().toLowerCase());
         continue;
@@ -91,18 +184,28 @@ export class Robots {
       const dis = t.match(/^disallow:\s*(\S+)/i);
       if (dis) {
         rulesStarted = true;
-        if (inOurGroup() && dis[1]) r.disallow.push(dis[1]);
+        if (dis[1]) disallow.push(dis[1]);
         continue;
       }
-      const allow = t.match(/^allow:\s*(\S+)/i);
-      if (allow) {
+      const allowMatch = t.match(/^allow:\s*(\S+)/i);
+      if (allowMatch) {
         rulesStarted = true;
-        if (inOurGroup() && allow[1]) r.allow.push(allow[1]);
+        if (allowMatch[1]) allow.push(allowMatch[1]);
         continue;
       }
-      // Any other directive (allow, crawl-delay, ...) also means the
+      // Any other directive (crawl-delay, sitemap, ...) also means the
       // current group's rule block has started.
       if (t.includes(":")) rulesStarted = true;
+    }
+    flush();
+    // RFC 9309 section 2.2.1: groups naming our own agent govern; the
+    // "*" groups are used only when no group matches our token.
+    const own = groups.filter((g) => g.agents.has("quarrybot"));
+    const chosen = own.length > 0 ? own : groups.filter((g) => g.agents.has("*"));
+    const r = new Robots();
+    for (const g of chosen) {
+      r.disallow.push(...g.disallow);
+      r.allow.push(...g.allow);
     }
     return r;
   }
@@ -113,24 +216,38 @@ export class Robots {
         headers: { "user-agent": USER_AGENT },
         signal: AbortSignal.timeout(10000),
       });
+      // RFC 9309 section 2.3.1.3: a 4xx robots.txt means no restrictions
+      // (everything allowed), but a 5xx response means the crawler must
+      // assume complete disallow for the origin (Q-ADV-3).
+      if (res.status >= 500 && res.status <= 599) return Robots.disallowAll();
       if (!res.ok) return new Robots(); // no robots file: everything allowed
       const body = await readBodyCapped(res, MAX_ROBOTS_BYTES);
       if (body === null) return new Robots(); // oversized robots file: ignore it
       return Robots.parse(body);
     } catch {
-      return new Robots(); // unreachable robots file: proceed, delays still apply
+      // A network failure is "unreachable" under the same RFC section:
+      // complete disallow, not allow-all (Q-ADV-3).
+      return Robots.disallowAll();
     }
   }
 
   allows(url: string): boolean {
-    const path = new URL(url).pathname;
+    // RFC 9309 matching is over the path-and-query, not the path alone:
+    // a rule like "Disallow: /*?print=" only makes sense against the
+    // query string (Q-ADV-4). Both sides are percent-encoded.
+    const u = new URL(url);
+    const target = u.pathname + u.search;
     let longestDisallow = -1;
     let longestAllow = -1;
     for (const d of this.disallow) {
-      if (robotsPatternMatches(d, path)) longestDisallow = Math.max(longestDisallow, d.length);
+      if (robotsPatternMatches(encodeRobotsPattern(d), target)) {
+        longestDisallow = Math.max(longestDisallow, d.length);
+      }
     }
     for (const a of this.allow) {
-      if (robotsPatternMatches(a, path)) longestAllow = Math.max(longestAllow, a.length);
+      if (robotsPatternMatches(encodeRobotsPattern(a), target)) {
+        longestAllow = Math.max(longestAllow, a.length);
+      }
     }
     if (longestDisallow < 0) return true;
     // Longest matching pattern wins; on a tie the Allow rule wins.
@@ -174,10 +291,23 @@ export async function readBodyCapped(res: Response, maxBytes: number): Promise<s
   return out;
 }
 
+// The allowlist check for followed URLs. A bare startsWith is not
+// enough when the prefix does not end in "/": the MDN prefix
+// ".../en-US/docs/Web" also string-matches the sibling trees
+// ".../docs/WebAssembly" and ".../docs/WebGL", which are outside the
+// declared scope. The character after the prefix must be a path
+// boundary ("/", "?", or the end of the URL).
+export function withinAllowedPrefix(url: string, prefix: string): boolean {
+  if (!url.startsWith(prefix)) return false;
+  if (prefix.endsWith("/")) return true;
+  const rest = url.slice(prefix.length);
+  return rest === "" || rest.startsWith("/") || rest.startsWith("?");
+}
+
 export interface Source {
   name: string;
   seed: string;
-  allowedPrefix: string; // only URLs starting with this string are followed
+  allowedPrefix: string; // only URLs inside this prefix are followed
   maxPages: number;
 }
 
@@ -202,6 +332,11 @@ export async function crawlSource(
   const robots = await Robots.load(origin);
 
   const seen = new Set<string>([seed]);
+  // The raw (pre-normalisation) form of each queued URL, kept because
+  // normalisation strips the trailing slash that relative-link
+  // resolution needs (see linkBase). Dedupe and fetching always use the
+  // normalised form; the raw form is only the resolution base.
+  const rawForms = new Map<string, string>([[seed, source.seed]]);
   // Final (post-redirect) URLs already stored in this crawl: two queued
   // URLs can redirect to the same page, and only the first may count.
   const storedFinals = new Set<string>();
@@ -221,6 +356,7 @@ export async function crawlSource(
 
     let html: string | null = null;
     let finalUrl = url;
+    let baseUrl = url;
 
     // Fetch with redirects followed manually: every hop is revalidated
     // against the source allowlist prefix, so a redirect can never pull
@@ -230,8 +366,13 @@ export async function crawlSource(
     const MAX_REDIRECT_HOPS = 5;
     async function fetchValidated(
       start: string,
-    ): Promise<{ body: string; finalUrl: string } | null> {
+    ): Promise<{ body: string; finalUrl: string; baseUrl: string } | null> {
       let current = start;
+      // The raw form of the URL being fetched, tracked in parallel:
+      // redirect targets are recorded before normalisation strips a
+      // directory's trailing slash, so the final page's links can
+      // resolve against the directory they actually live in (K2).
+      let currentRaw = rawForms.get(start) ?? start;
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
         // Every hop is re-checked against robots.txt, not just the
         // originally queued URL: a redirect into a disallowed path must
@@ -246,16 +387,18 @@ export async function crawlSource(
           const location = res.headers.get("location");
           await res.body?.cancel().catch(() => {});
           if (!location || hop === MAX_REDIRECT_HOPS) return null;
-          let next: string | null;
+          let nextRaw: string;
           try {
-            next = normalizeUrl(new URL(location, current).toString());
+            nextRaw = new URL(location, currentRaw).toString();
           } catch {
             return null;
           }
+          const next = normalizeUrl(nextRaw);
           // normalizeUrl already restricts to http/https; the target must
           // also still live under the allowed prefix.
-          if (!next || !next.startsWith(source.allowedPrefix)) return null;
+          if (!next || !withinAllowedPrefix(next, source.allowedPrefix)) return null;
           current = next;
+          currentRaw = nextRaw;
           continue;
         }
         if (!res.ok) return null;
@@ -263,7 +406,7 @@ export async function crawlSource(
         if (!type.includes("text/html")) return null;
         const body = await readBodyCapped(res, MAX_PAGE_BYTES);
         if (body === null) return null; // over the size cap
-        return { body, finalUrl: current };
+        return { body, finalUrl: current, baseUrl: linkBase(currentRaw) };
       }
       return null;
     }
@@ -276,6 +419,7 @@ export async function crawlSource(
         if (result === null) return;
         html = result.body;
         finalUrl = result.finalUrl;
+        baseUrl = result.baseUrl;
       } catch (e) {
         if (attempt === 1) {
           // A failure the retry could not fix must be diagnosable: log
@@ -290,14 +434,15 @@ export async function crawlSource(
     }
     if (html === null) return;
 
-    // Links resolve against the FINAL url (after redirects, trailing slash
-    // intact) — resolving "assert.html" against the normalised ".../api"
-    // would drop the last segment and leave the docs tree entirely.
+    // Links resolve against the FINAL url after redirects, in its raw
+    // directory form (baseUrl, from linkBase) — resolving "assert.html"
+    // against the normalised slash-less ".../api" would drop the last
+    // segment and leave the docs tree entirely (K2).
     // Extraction is guarded: one malformed page must be skipped, never
     // abort the whole crawl.
     let extracted;
     try {
-      extracted = extractPage(html, finalUrl);
+      extracted = extractPage(html, baseUrl);
     } catch (e) {
       console.error(
         `crawl: extraction failed for ${finalUrl}: ${e instanceof Error ? e.message : String(e)}`,
@@ -327,9 +472,12 @@ export async function crawlSource(
       if (seen.size >= source.maxPages) break;
       const n = normalizeUrl(link);
       if (!n || seen.has(n)) continue;
-      if (!n.startsWith(source.allowedPrefix)) continue;
+      if (!withinAllowedPrefix(n, source.allowedPrefix)) continue;
       if (SKIP_EXT.test(new URL(n).pathname)) continue;
       seen.add(n);
+      // Remember the raw resolved form (a directory link keeps its
+      // trailing slash here) as this URL's link-resolution base (K2).
+      if (!rawForms.has(n)) rawForms.set(n, link);
       // Enqueued either way: pages already stored are still traversed so
       // the crawl can reach deeper pages through them.
       queue.push(n);

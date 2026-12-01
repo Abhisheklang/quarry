@@ -35,13 +35,24 @@ test("extractPage finds unquoted hrefs (Node.js docs style)", () => {
   assert.ok(page.links.some((l) => l === "https://nodejs.org/api/single.html"));
 });
 
-test("decodeEntities leaves out-of-range code points untouched instead of throwing", () => {
-  assert.equal(decodeEntities("a &#1114112; b"), "a &#1114112; b");
-  assert.equal(decodeEntities("a &#x110000; b"), "a &#x110000; b");
-  assert.equal(decodeEntities("a &#999999999; b"), "a &#999999999; b");
+test("decodeEntities substitutes U+FFFD for out-of-range code points (Q-ADV-5)", () => {
+  assert.equal(decodeEntities("a &#1114112; b"), "a � b");
+  assert.equal(decodeEntities("a &#x110000; b"), "a � b");
+  assert.equal(decodeEntities("a &#999999999; b"), "a � b");
   // Valid entities still decode, including the maximum valid code point.
   assert.equal(decodeEntities("&#65;&#x42;"), "AB");
   assert.equal(decodeEntities("&#1114111;"), String.fromCodePoint(0x10ffff));
+});
+
+test("decodeEntities substitutes U+FFFD for lone surrogate entities (Q-ADV-6)", () => {
+  for (const entity of ["&#xD800;", "&#xDFFF;", "&#55296;", "&#57343;"]) {
+    const out = decodeEntities(entity);
+    assert.equal(out, "�", entity);
+    assert.ok(!/[\uD800-\uDFFF]/.test(out), `${entity} must not emit a lone surrogate`);
+  }
+  // A real astral character written as one entity still decodes.
+  assert.equal(decodeEntities("&#128512;"), "😀");
+  assert.equal(decodeEntities("&#x1F600;"), "😀");
 });
 
 test("decodeEntities decodes common named entities (K4)", () => {
@@ -64,6 +75,43 @@ test("extractPage survives a page containing an out-of-range entity", () => {
   </main></body></html>`;
   const page = extractPage(html, "https://example.com/docs/page");
   assert.ok(page.text.includes("otherwise normal text"));
+});
+
+test("extractPage strips script and style bodies with whitespace in the end tag (Q-ADV-7)", () => {
+  const wrap = (inner: string) =>
+    `<html><head><title>T</title></head><body><main><p>real page content for extraction</p>${inner}</main></body></html>`;
+  for (const [html, secret] of [
+    [wrap(`<script>SECRETSCRIPT</script >`), "SECRETSCRIPT"],
+    [wrap(`<script>SECRETSCRIPT</script\n>`), "SECRETSCRIPT"],
+    [wrap(`<style>SECRETSTYLE</style\t>`), "SECRETSTYLE"],
+    [wrap(`<style>SECRETSTYLE</style >`), "SECRETSTYLE"],
+  ] as const) {
+    const page = extractPage(html, "https://example.com/");
+    assert.ok(!page.text.includes(secret), `leaked: ${secret}`);
+    assert.ok(page.text.includes("real page content"), "real content must survive");
+  }
+});
+
+test("extractPage drops an unclosed script or style body entirely (Q-ADV-7)", () => {
+  const big = "x".repeat(100_000);
+  const scriptPage = extractPage(
+    `<html><head><title>T</title></head><body><main><p>real page content</p><script>${big}`,
+    "https://example.com/",
+  );
+  assert.ok(scriptPage.text.includes("real page content"));
+  assert.ok(scriptPage.text.length < 1000, `unclosed script leaked ${scriptPage.text.length} chars`);
+  const stylePage = extractPage(
+    `<html><head><title>T</title></head><body><main><p>real page content</p><style>${big}`,
+    "https://example.com/",
+  );
+  assert.ok(stylePage.text.length < 1000, `unclosed style leaked ${stylePage.text.length} chars`);
+  // A normally closed script still strips, and following text survives.
+  const closed = extractPage(
+    `<html><head><title>T</title></head><body><main><script>var a = 1;</script><p>after script content</p></main></body></html>`,
+    "https://example.com/",
+  );
+  assert.ok(closed.text.includes("after script content"));
+  assert.ok(!closed.text.includes("var a"));
 });
 
 test("extractPage pulls title, main text, headings and links", () => {
