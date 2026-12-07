@@ -4,18 +4,17 @@
 
 <h1 align="center">Quarry</h1>
 
-<p align="center"><b>Search the docs. Own the engine.</b></p>
+<p align="center">Search engine for developer documentation.</p>
 
 <p align="center">
-  A working search engine for developer documentation: own crawler, own inverted
-  index, own BM25 ranking. Built from scratch in TypeScript with
-  <b>zero dependencies</b>. No search APIs, no borrowed results.
+  A search engine for developer documentation, written in TypeScript. It has its
+  own crawler, inverted index and BM25 ranking, and does not call an external
+  search service.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT licence">
   <img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen" alt="Node 22+">
-  <img src="https://img.shields.io/badge/dependencies-0-blue" alt="Zero dependencies">
 </p>
 
 ## Screenshots
@@ -32,24 +31,24 @@
 
 ## What is Quarry?
 
-Quarry is a search engine built from scratch in TypeScript. It takes the Google architecture, **crawl → index → rank → results page**, and scopes it to one territory instead of the whole web: developer documentation. You type a question, and Quarry answers from its own index of pages its own crawler fetched. If a page was never crawled, it can never appear. Every score it returns can be traced back to the ranking formula.
+Quarry is a search engine written in TypeScript. It follows the usual pipeline, **crawl, index, rank, results page**, scoped to developer documentation instead of the whole web. You type a question, and Quarry answers from its index of pages its crawler fetched. If a page was never crawled, it cannot appear. Scores come from the ranking formula described below.
 
-The reference crawl run for this README indexed **3,917 pages** (MDN 3,500 · React 221 · TypeScript 125 · Node.js 71) into a 45.7 MB index holding 33,646 unique terms. Searching *"how do promises work"* returns 3,049 candidate results in about 5 ms, topped by MDN's Promise reference page. Every score is produced by the BM25 implementation in `src/engine.ts`.
+The reference crawl run for this README indexed **3,917 pages** (MDN 3,500 · React 221 · TypeScript 125 · Node.js 71) into a 45.7 MB index holding 33,646 unique terms. Searching *"how do promises work"* returns 3,049 candidate results in about 5 ms, topped by MDN's Promise reference page. Scores are produced by the BM25 implementation in `src/engine.ts`.
 
-## Why build a search engine from scratch?
+## Why build a search engine?
 
-Because using one and understanding one are different things. Quarry exists to answer, in running code: how does a crawler stay polite and still finish? What does an inverted index actually store? Why does BM25 beat raw term counting? There is no Lucene, no Elasticsearch, no Algolia and no search API underneath. Every layer is in this repository, small enough to read end to end, and every number on the dashboard is measured from the real index, not asserted.
+Because using one and understanding one are different things. Quarry exists to answer, in running code: how does a crawler stay polite and still finish? What does an inverted index actually store? Why does BM25 beat raw term counting? There is no Lucene, no Elasticsearch, no Algolia and no search API underneath. Every layer is in this repository, and the numbers on the dashboard are computed from the index.
 
 ## Features
 
-- **Own crawler**: breadth-first, deduplicating, boilerplate-aware; respects every site's `robots.txt` and enforces per-host politeness delays
-- **Own inverted index**: every term mapped to its pages and positions, with field weighting (title ×3, headings ×2, body ×1)
-- **BM25 ranking**: rarity-weighted, length-normalised scoring; the same family of algorithm real engines are built on
-- **Snippets**: cut around the first match, with query terms highlighted
-- **Search page + results UI**: source filters (MDN / Node.js / TypeScript / React), result counts and query timings, responsive down to phone widths
-- **Index dashboard**. The machinery measured, not claimed: pages per source, vocabulary size, most widespread terms
-- **JSON API**: `GET /api/search?q=...` and `GET /api/stats`; the web UI is just one client of the engine
-- **Zero dependencies**: the whole product is TypeScript on Node's standard library; there is nothing to `npm install`
+- **Crawler**: breadth-first, deduplicating, removes boilerplate; checks each site's `robots.txt` and enforces per-host politeness delays
+- **Inverted index**: every term mapped to its pages and positions, with field weighting (title ×3, headings ×2, body ×1)
+- **BM25 ranking**: rarity-weighted, length-normalised scoring
+- **Snippets**: cut around the first match, query terms highlighted
+- **Search page and results UI**: source filters (MDN / Node.js / TypeScript / React), result counts and query timings, responsive down to phone widths
+- **Index dashboard**: pages per source, vocabulary size, most widespread terms
+- **JSON API**: `GET /api/search?q=...` and `GET /api/stats`; the web UI uses the same engine
+- **Dependencies**: none. Quarry is TypeScript on Node's standard library, so there is nothing to `npm install`
 
 ## Quickstart
 
@@ -72,7 +71,7 @@ curl "http://localhost:3000/api/search?q=how+do+promises+work"
 
 ## The corpus
 
-A deliberately fenced allowlist, deep on one territory instead of thin on everything. The crawler never leaves these prefixes:
+The corpus is a fixed allowlist. The crawler never leaves these prefixes:
 
 | Source | Scope | Cap |
 | --- | --- | --- |
@@ -88,9 +87,9 @@ Re-running `node src/crawl.ts --live` resumes: pages already stored are not stor
 1. **Crawl.** Starting from seed pages, the crawler fetches a page, extracts its main text, and follows links inside the allowlist, checking `robots.txt` first and pausing between requests to each host.
 2. **Index.** Each page is tokenised and stemmed, and an inverted index is built: for every term, the list of pages containing it and the exact positions. Document lengths and term rarity are recorded for ranking.
 3. **Rank.** A query is tokenised the same way; candidate pages are scored with BM25 (term frequency saturated and normalised by document length, weighted by inverse document frequency), with title and heading matches boosted by the field weighting baked into the index.
-4. **Present.** The top results get snippets cut around the first match, terms highlighted, and the whole thing is served by one dependency-free Node server that renders the pages itself.
+4. **Present.** The top results get snippets cut around the first match, terms highlighted, and the results are served by a Node server that renders the pages itself.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the index format, the ranking parameters, and the honest limitations.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the index format, the ranking parameters, and the limitations.
 
 ## Project structure
 
@@ -110,7 +109,7 @@ docs/             architecture notes, screenshots, demo recording
 ## Tests
 
 ```bash
-npm test   # node --test: 56 tests, no framework, no install
+npm test   # node --test: 77 tests, no framework, no install
 ```
 
 ## FAQ
@@ -119,7 +118,7 @@ npm test   # node --test: 56 tests, no framework, no install
 No. There is no search library and no search API anywhere in the stack. The crawler, the inverted index, the BM25 scorer and the results page are all in `src/`, written for this project, running on Node's standard library alone.
 
 **What is BM25?**
-The ranking function most real search engines are built on. A page scores higher when your query terms appear in it often, but with diminishing returns, so stuffing a term stops helping. Rare terms count for more than common ones, and long documents are normalised so they don't win just by being long. Quarry's implementation is `search()` in `src/engine.ts`; the dashboard shows the vocabulary and document statistics it works from.
+A ranking function used by many search engines. A page scores higher when your query terms appear in it often, but with diminishing returns, so repeating a term stops helping. Rare terms count for more than common ones, and long documents are normalised so they do not win just by being long. Quarry's implementation is `search()` in `src/engine.ts`; the dashboard shows the vocabulary and document statistics it works from.
 
 **Can Quarry search my own documentation?**
 The shipped corpus is a fixed allowlist (MDN, Node.js, TypeScript, React) defined in `src/crawl.ts`. To search a different territory, change the seed list and caps there, re-run the crawl, and rebuild the index. The engine doesn't care what the pages are about.
@@ -139,4 +138,4 @@ Yes. Every host's `robots.txt` is checked before fetching, and per-host politene
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE). Quarry is 100% original code; the licence carries only its own copyright. The documentation pages it crawls and indexes belong to their respective owners and are never redistributed. Quarry indexes them, exactly as any search engine does.
+MIT, see [LICENSE](LICENSE). The documentation pages Quarry crawls and indexes belong to their respective owners and are not redistributed.

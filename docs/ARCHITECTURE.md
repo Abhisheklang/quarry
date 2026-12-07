@@ -1,4 +1,4 @@
-# Quarry — architecture notes
+# Quarry: architecture notes
 
 How the engine is put together, the decisions behind it, and the limitations
 stated plainly. Everything here describes the code in `src/` as shipped.
@@ -16,7 +16,7 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
 - **Breadth-first** from each source's seed, following only links inside the
   source's allowlisted prefix. Asset URLs (images, PDFs, archives, code) are
   skipped by extension.
-- **Robots**: each origin's `robots.txt` is fetched once and parsed by hand —
+- **Robots**: each origin's `robots.txt` is fetched once and parsed in this project:
   the `*` group plus a `QuarryBot` group if one exists; `Disallow` paths are
   prefix-matched. If the file is missing or unreachable, crawling proceeds
   (politeness delays still apply).
@@ -32,16 +32,16 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
   so an interrupted crawl keeps its progress; a re-run skips storing pages it
   already has.
 - **Two extraction lessons baked in**: `href` attributes may be unquoted
-  (Node.js docs) — the link pattern accepts quoted and unquoted forms; and
+  (Node.js docs): the link pattern accepts quoted and unquoted forms; and
   relative links resolve against the page's *final* URL after redirects,
-  in its raw directory form — normalisation strips a directory's
+  in its raw directory form. Normalisation strips a directory's
   trailing slash for dedupe, so the slash is restored for resolution
   (`linkBase` in `src/crawler.ts`), because resolving `assert.html`
   against a normalised `.../api` (no trailing slash) silently leaves
   the docs tree.
 - **Boilerplate cut**: at index time, template footer blocks that ride
   inside `<main>` (MDN's "Help improve MDN" panel) are cut when their
-  marker appears in the latter half of a page — before that cut, the word
+  marker appears in the latter half of a page. Before that cut, the word
   "contributor" appeared in 98% of the corpus.
 
 ## The index (`src/engine.ts`)
@@ -49,7 +49,7 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
 - **Tokenising**: lowercase, split on non-alphanumerics, drop a ~120-word
   stopword list, then a light suffix stemmer (plurals, `-ing`, `-ed`, `-ly`,
   silent final `-e`, doubled-consonant collapse). The stemmer's job is
-  *consistency* — `promise`, `promises` and `promising` all become `promis`
+  *consistency*: `promise`, `promises` and `promising` all become `promis`
   on both the document side and the query side.
 - **Field weighting by repetition**: the indexed token stream is
   `title ×3 + headings ×2 + body ×1`. A term in the title therefore earns

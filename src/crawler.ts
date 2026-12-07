@@ -1,6 +1,6 @@
 // The Quarry crawler: robots.txt aware, per-host politeness delays, small
 // per-host concurrency, breadth-first inside an allowlisted path prefix.
-// Hand-written — no crawl libraries.
+// Written for this project, with no crawl libraries.
 import { extractPage } from "./text.ts";
 
 export interface CrawledPage {
@@ -12,7 +12,7 @@ export interface CrawledPage {
 }
 
 export const USER_AGENT =
-  "QuarryBot/1.0 (from-scratch search engine; respects robots.txt)";
+  "QuarryBot/1.0 (search engine; respects robots.txt)";
 
 // The base a page's relative links resolve against (K2). Normalisation
 // strips the trailing slash from directory URLs (".../api/" becomes
@@ -435,7 +435,7 @@ export async function crawlSource(
     if (html === null) return;
 
     // Links resolve against the FINAL url after redirects, in its raw
-    // directory form (baseUrl, from linkBase) — resolving "assert.html"
+    // directory form (baseUrl, from linkBase): resolving "assert.html"
     // against the normalised slash-less ".../api" would drop the last
     // segment and leave the docs tree entirely (K2).
     // Extraction is guarded: one malformed page must be skipped, never

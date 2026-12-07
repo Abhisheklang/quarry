@@ -1,5 +1,5 @@
 // The Quarry web service: search page, results, JSON API and the index
-// dashboard — one dependency-free Node server rendering HTML itself.
+// dashboard. One Node server, rendering HTML itself.
 //
 //   PORT=3000 node src/server.ts
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -19,7 +19,7 @@ if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
 if (!existsSync(INDEX_PATH)) {
   console.error(
     `No index at ${INDEX_PATH}. Run the crawl and the index build first:\n` +
-      `  node src/crawl.ts && node src/build-index.ts`,
+      `  node src/crawl.ts --live && node src/build-index.ts`,
   );
   process.exit(1);
 }
@@ -39,7 +39,7 @@ const index = JSON.parse(readFileSync(INDEX_PATH, "utf-8")) as Index;
 const indexSizeMb = Number((statSync(INDEX_PATH).size / 1_000_000).toFixed(1));
 const info = stats(index);
 console.log(
-  `Quarry: ${info.documents} docs, ${info.terms} terms, index ${indexSizeMb} MB — http://localhost:${PORT}`,
+  `Quarry: ${info.documents} docs, ${info.terms} terms, index ${indexSizeMb} MB, http://localhost:${PORT}`,
 );
 
 // ---------- helpers ----------
@@ -225,21 +225,21 @@ function homePage(): string {
 <main class="home">
   <img class="badge" src="/assets/logo.png" alt="Quarry logo">
   <h1 class="wordmark">Quarry</h1>
-  <p class="tagline">Search the docs. Own the engine.</p>
+  <p class="tagline">Search developer documentation.</p>
   <form class="searchbox" action="/search" method="get" role="search">
     <input name="q" type="search" placeholder="Try: how do promises work" autofocus required aria-label="Search query">
     <button type="submit">Search</button>
   </form>
   <div class="stats">
-    <b>${info.documents.toLocaleString()}</b> pages indexed · <b>${info.terms.toLocaleString()}</b> terms · crawled and ranked by Quarry itself
+    <b>${info.documents.toLocaleString()}</b> pages indexed · <b>${info.terms.toLocaleString()}</b> terms
     <div class="sources-line">${SOURCE_NAMES.map((s) => `<span class="pill">${esc(s)} · ${(info.sources[s] ?? 0).toLocaleString()}</span>`).join("")}</div>
   </div>
   <footer>
-    A working search engine built from scratch — own crawler, own index, own ranking. No search APIs.<br>
+    A search engine for developer documentation, with its own crawler, index and ranking.<br>
     <a href="/dashboard">Index dashboard</a> · <a href="/api/stats">API</a> · ${GITHUB_LINK}
   </footer>
 </main>`;
-  return pageShell("Quarry — search the docs", body);
+  return pageShell("Quarry: search developer documentation", body);
 }
 
 const PAGE_SIZE = 10;
@@ -294,7 +294,7 @@ function resultsPage(q: string, source: string, page = 1): string {
   ${pager}
   ${siteFooter()}
 </div>`;
-  return pageShell(`${q} — Quarry`, body);
+  return pageShell(`${q} - Quarry`, body);
 }
 
 function dashboardPage(): string {
@@ -312,7 +312,7 @@ function dashboardPage(): string {
 <div class="wrap" style="max-width:860px">
   <div class="dash-head">
     <a href="/"><img class="badge" src="/assets/logo.png" alt="Quarry"></a>
-    <div><h1>Index dashboard</h1><div style="color:var(--muted);font-size:13.5px">The machinery, measured — not claimed.</div></div>
+    <div><h1>Index dashboard</h1><div style="color:var(--muted);font-size:13.5px">Statistics from the current index.</div></div>
   </div>
   <div class="cards">
     <div class="card"><div class="num">${info.documents.toLocaleString()}</div><div class="lbl">pages indexed</div></div>
@@ -326,7 +326,7 @@ function dashboardPage(): string {
   <p><a href="/" style="color:var(--amber-dark);text-decoration:none">← Back to search</a></p>
   ${siteFooter()}
 </div>`;
-  return pageShell("Index dashboard — Quarry", body);
+  return pageShell("Index dashboard - Quarry", body);
 }
 
 // ---------- server ----------
@@ -454,7 +454,7 @@ function route(req: IncomingMessage, res: ServerResponse): void {
   const asset = ASSETS[url.pathname];
   if (asset) return send(200, asset.type, asset.body);
   if (url.pathname === "/health") return send(200, "application/json", `{"ok":true}`);
-  return send(404, "text/html; charset=utf-8", pageShell("Not found — Quarry", `<div class="wrap"><div class="empty"><h2>404</h2><p>That page is not in the index — or anywhere else here. <a href="/">Back to search</a></p></div></div>`));
+  return send(404, "text/html; charset=utf-8", pageShell("Not found - Quarry", `<div class="wrap"><div class="empty"><h2>404</h2><p>That page is not here. <a href="/">Back to search</a></p></div></div>`));
 }
 
 server.listen(PORT);

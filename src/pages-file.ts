@@ -32,7 +32,7 @@ export function readPagesJsonl(path: string): CrawledPage[] {
     try {
       parsed = JSON.parse(line);
     } catch {
-      // torn last line from an interrupted crawl — skip it
+      // torn last line from an interrupted crawl, skip it
       continue;
     }
     if (!isCrawledPage(parsed)) {

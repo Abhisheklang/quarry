@@ -1,5 +1,5 @@
 // Text machinery for Quarry: HTML extraction, tokenising, stopwords, stemming.
-// Everything hand-written — no parsing or NLP libraries.
+// Written for this project, with no parsing or NLP libraries.
 
 const STOPWORDS = new Set(
   (
@@ -185,7 +185,7 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
 
   const links: string[] = [];
   // href may be double-quoted, single-quoted, or unquoted (Node.js docs
-  // use unquoted attributes — a quoted-only pattern silently finds nothing).
+  // use unquoted attributes: a quoted-only pattern silently finds nothing).
   const hrefRe = /<a\s[^>]*?href=(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
   let m: RegExpExecArray | null;
   while ((m = hrefRe.exec(html)) !== null) {
@@ -194,7 +194,7 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
     try {
       links.push(new URL(href, pageUrl).toString());
     } catch {
-      // not a usable URL — skip
+      // not a usable URL, skip
     }
   }
   return { title, headings: headingParts.join(" "), text, links };

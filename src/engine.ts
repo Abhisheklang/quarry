@@ -1,5 +1,5 @@
 // The Quarry engine: inverted index with positions + BM25 ranking +
-// snippet generation. Hand-written — no search libraries.
+// snippet generation. Written for this project, with no search libraries.
 import { tokenize } from "./text.ts";
 import type { CrawledPage } from "./crawler.ts";
 
@@ -26,7 +26,7 @@ const B = 0.75;
 
 // Boilerplate cut, applied at index time: documentation templates append
 // community/footer blocks inside <main> (MDN's "Help improve MDN" panel is
-// the big one — it put "contributor" in 98% of pages). A marker only cuts
+// the big one: it put "contributor" in 98% of pages). A marker only cuts
 // when it appears in the latter half of the page, so a page genuinely about
 // contributing is not truncated.
 const BOILERPLATE_MARKERS = [
@@ -57,7 +57,7 @@ export function buildIndex(pages: CrawledPage[]): Index {
     const text = stripBoilerplate(page.text);
     // Field weighting by repetition: title tokens count three times,
     // heading tokens twice, body tokens once. Crude, effective, and easy
-    // to explain — a match where it matters most wins.
+    // to explain: a match where it matters most wins.
     const cleanTitle = page.title.replace(/\s*[|\-–—]\s*(MDN|React|Node\.js|TypeScript).*$/i, "");
     const stream = [
       ...tokenize(cleanTitle),
