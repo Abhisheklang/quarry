@@ -77,7 +77,7 @@ The corpus is a fixed allowlist. The crawler never leaves these prefixes:
 | --- | --- | --- |
 | MDN Web Docs | `developer.mozilla.org/en-US/docs/Web` | 3,500 pages |
 | Node.js | `nodejs.org/api/` | 200 pages |
-| TypeScript | `typescriptlang.org/docs/` | 700 pages |
+| TypeScript | `www.typescriptlang.org/docs/` | 700 pages |
 | React | `react.dev/` | 500 pages |
 
 Re-running `node src/crawl.ts --live` resumes: pages already stored are not stored twice. Live crawling always takes an explicit selection (source names or `--live`); a bare run fetches nothing, and `--dry-run` lists the selected sources without fetching. The index data (`data/`) is generated and intentionally not committed; the screenshots above are from a reference crawl run with exactly these settings.
