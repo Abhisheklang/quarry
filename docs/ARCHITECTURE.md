@@ -16,10 +16,12 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
 - **Breadth-first** from each source's seed, following only links inside the
   source's allowlisted prefix. Asset URLs (images, PDFs, archives, code) are
   skipped by extension.
-- **Robots**: each origin's `robots.txt` is fetched once and parsed in this project:
-  the `*` group plus a `QuarryBot` group if one exists; `Disallow` paths are
-  prefix-matched. If the file is missing or unreachable, crawling proceeds
-  (politeness delays still apply).
+- **Robots**: each origin's `robots.txt` is fetched once and parsed in this project.
+  A group naming `QuarryBot` governs on its own when one exists; the `*` group
+  applies only when no group names our agent. Rules match the path and query
+  with RFC 9309 wildcards, and the longest matching rule wins (an `Allow` wins
+  a tie). A missing file or a 4xx response means no restrictions; a 5xx
+  response or an unreachable file means the origin is not crawled at all.
 - **Politeness**: request *starts* to a host are spaced by a minimum delay
   (200 ms default) across all workers; per-host concurrency is 2. The crawler
   identifies itself as `QuarryBot/1.0`.
