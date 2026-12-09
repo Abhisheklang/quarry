@@ -311,7 +311,7 @@ function dashboardPage(): string {
 <div class="wrap" style="max-width:860px">
   <div class="dash-head">
     <a href="/"><img class="badge" src="/assets/logo.png" alt="Quarry"></a>
-    <div><h1>Index dashboard</h1><div style="color:var(--muted);font-size:13.5px">Statistics from the current index.</div></div>
+    <div><h1>Index dashboard</h1></div>
   </div>
   <div class="cards">
     <div class="card"><div class="num">${info.documents.toLocaleString()}</div><div class="lbl">pages indexed</div></div>
