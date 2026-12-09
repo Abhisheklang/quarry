@@ -48,7 +48,7 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
 
 ## The index (`src/engine.ts`)
 
-- **Tokenising**: lowercase, split on non-alphanumerics, drop a ~120-word
+- **Tokenising**: lowercase, split on non-alphanumerics, drop a 91-word
   stopword list, then a light suffix stemmer (plurals, `-ing`, `-ed`, `-ly`,
   silent final `-e`, doubled-consonant collapse). The stemmer's job is
   *consistency*: `promise`, `promises` and `promising` all become `promis`
