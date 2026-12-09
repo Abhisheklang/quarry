@@ -4,8 +4,6 @@
 
 <h1 align="center">Quarry</h1>
 
-<p align="center">Search engine for developer documentation.</p>
-
 <p align="center">
   A search engine for developer documentation, written in TypeScript. It has its
   own crawler, inverted index and BM25 ranking, and does not call an external
