@@ -235,7 +235,6 @@ function homePage(): string {
     <div class="sources-line">${SOURCE_NAMES.map((s) => `<span class="pill">${esc(s)} · ${(info.sources[s] ?? 0).toLocaleString()}</span>`).join("")}</div>
   </div>
   <footer>
-    A search engine for developer documentation, with its own crawler, index and ranking.<br>
     <a href="/dashboard">Index dashboard</a> · <a href="/api/stats">API</a> · ${GITHUB_LINK}
   </footer>
 </main>`;
