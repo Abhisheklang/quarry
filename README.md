@@ -107,7 +107,7 @@ docs/             architecture notes, screenshots, demo recording
 ## Tests
 
 ```bash
-npm test   # node --test: 77 tests, no framework, no install
+npm test   # node --test, no framework, no install
 ```
 
 ## FAQ
