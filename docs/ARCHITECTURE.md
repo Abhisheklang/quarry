@@ -43,8 +43,7 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
   the docs tree.
 - **Boilerplate cut**: at index time, template footer blocks that ride
   inside `<main>` (MDN's "Help improve MDN" panel) are cut when their
-  marker appears in the latter half of a page. Before that cut, the word
-  "contributor" appeared in 98% of the corpus.
+  marker appears in the latter half of a page.
 
 ## The index (`src/engine.ts`)
 
@@ -93,10 +92,9 @@ window; matched words are wrapped in `**…**` by the engine and rendered as
 
 ## Limitations, stated plainly
 
-- **Corpus scope**: four documentation sources; the reference crawl indexed
-  3,917 pages (MDN hit its 3,500 cap; the other sources' in-prefix trees
-  were exhausted below their caps). Quarry is not, and does not claim to
-  be, a web-scale engine.
+- **Corpus scope**: four documentation sources, each with a page cap in
+  the crawl configuration. Quarry is not, and does not claim to be, a
+  web-scale engine.
 - **No link-graph ranking**: there is no PageRank analogue; ranking is
   content-only (BM25 + field weighting).
 - **Light stemmer**: merges the commonest inflections; a full Porter

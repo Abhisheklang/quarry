@@ -31,7 +31,7 @@
 
 Quarry is a search engine written in TypeScript. It follows the usual pipeline, **crawl, index, rank, results page**, scoped to developer documentation instead of the whole web. You type a question, and Quarry answers from its index of pages its crawler fetched. If a page was never crawled, it cannot appear. Scores come from the ranking formula described below.
 
-The reference crawl run for this README indexed **3,917 pages** (MDN 3,500 · React 221 · TypeScript 125 · Node.js 71) into a 45.7 MB index holding 33,646 unique terms. Searching *"how do promises work"* returns 3,049 candidate results in about 5 ms, topped by MDN's Promise reference page. Scores are produced by the BM25 implementation in `src/engine.ts`.
+The reference crawl indexes developer documentation from MDN, React, TypeScript and Node.js. Searching *"how do promises work"* returns MDN's Promise reference page at the top. Scores are produced by the BM25 implementation in `src/engine.ts`.
 
 ## Why build a search engine?
 
@@ -121,8 +121,8 @@ A ranking function used by many search engines. A page scores higher when your q
 **Can Quarry search my own documentation?**
 The shipped corpus is a fixed allowlist (MDN, Node.js, TypeScript, React) defined in `src/crawl.ts`. To search a different territory, change the seed list and caps there, re-run the crawl, and rebuild the index. The engine doesn't care what the pages are about.
 
-**How big is the index, and how fast is search?**
-The reference crawl's index is 45.7 MB for 3,917 pages and 33,646 unique terms, held in memory by the server. The example query above scores 3,049 candidate pages in about 5 ms.
+**How is the index stored?**
+The index is a single file the server holds in memory. The dashboard shows the vocabulary and document statistics it works from.
 
 **Does the crawler respect robots.txt?**
 Yes. Every host's `robots.txt` is checked before fetching, and per-host politeness delays are enforced between requests. Pages a site asks crawlers to skip are never fetched, so they can never appear in results.
