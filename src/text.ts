@@ -174,6 +174,9 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
     .replace(/<style[\s\S]*?(?:<\/style\s*>|$)/gi, " ")
     .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
     .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<header[\s\S]*?<\/header>/gi, " ")
+    .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside[\s\S]*?<\/aside>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ");
 
   const headingParts: string[] = [];
@@ -231,13 +234,18 @@ export function tokenize(text: string): string[] {
   // short) and "C#" likewise. Expand them to searchable word forms first;
   // the same expansion runs at index time and query time, so they meet.
   const prepared = text
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/c\+\+/g, " cpp ")
     .replace(/c#/g, " csharp ");
   const raw = prepared.split(/[^a-z0-9]+/);
   const out: string[] = [];
   for (const tok of raw) {
-    if (tok.length < 2) continue;
+    // Single letters are real search terms (the C and R languages);
+    // single digits are noise. Stopwords below still drop "a" and "i".
+    if (tok.length < 2 && !/^[a-z]$/.test(tok)) continue;
+    if (tok === "s" || tok === "t") continue; // possessive/contraction fragments
     if (STOPWORDS.has(tok)) continue;
     out.push(stem(tok));
   }

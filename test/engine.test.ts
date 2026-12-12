@@ -138,3 +138,18 @@ test("a query with no corpus match returns nothing, not an invention", () => {
   const out = search(index, "quantum chromodynamics");
   assert.equal(out.total, 0);
 });
+
+test("overlapping query terms highlight once, without nested markers", () => {
+  const idx = buildIndex([
+    { url: "https://example.com/js", source: "MDN", title: "JavaScript", headings: "", text: "JavaScript and java are different languages. ".repeat(4) },
+  ]);
+  const out = search(idx, "java javascript");
+  const snippet = out.results[0]?.snippet ?? "";
+  assert.ok(snippet.includes("**JavaScript**"), snippet);
+  assert.ok(!snippet.includes("****"), `markers must not nest: ${snippet}`);
+});
+
+test("fractional limit and offset are floored in the engine", () => {
+  const out = search(index, "promise", { limit: 2.5, offset: 0.5 });
+  assert.equal(out.results.length, 2);
+});

@@ -221,8 +221,9 @@ export class Robots {
       // assume complete disallow for the origin (Q-ADV-3).
       if (res.status >= 500 && res.status <= 599) return Robots.disallowAll();
       if (!res.ok) return new Robots(); // no robots file: everything allowed
-      const body = await readBodyCapped(res, MAX_ROBOTS_BYTES);
-      if (body === null) return new Robots(); // oversized robots file: ignore it
+      // RFC 9309: parse at least the first 500 KiB of an oversized file
+      // instead of ignoring it and allowing everything.
+      const body = await readBodyPrefix(res, MAX_ROBOTS_BYTES);
       return Robots.parse(body);
     } catch {
       // A network failure is "unreachable" under the same RFC section:
@@ -291,6 +292,33 @@ export async function readBodyCapped(res: Response, maxBytes: number): Promise<s
   return out;
 }
 
+// Read at most maxBytes of a body and return that prefix, cancelling the
+// rest. Used for robots.txt, where the rules at the top of an oversized
+// file still govern.
+export async function readBodyPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let out = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (total + value.byteLength > maxBytes) {
+        out += decoder.decode(value.subarray(0, maxBytes - total));
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      total += value.byteLength;
+      out += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return out;
+}
+
 // The allowlist check for followed URLs. A bare startsWith is not
 // enough when the prefix does not end in "/": the MDN prefix
 // ".../en-US/docs/Web" also string-matches the sibling trees
@@ -298,6 +326,10 @@ export async function readBodyCapped(res: Response, maxBytes: number): Promise<s
 // declared scope. The character after the prefix must be a path
 // boundary ("/", "?", or the end of the URL).
 export function withinAllowedPrefix(url: string, prefix: string): boolean {
+  // The prefix directory itself, in slash-less normalised form, is inside
+  // the prefix: seeds such as nodejs.org/api/ normalise to .../api and
+  // redirect back to .../api/, and that redirect must not be rejected.
+  if (prefix.endsWith("/") && url === prefix.slice(0, -1)) return true;
   if (!url.startsWith(prefix)) return false;
   if (prefix.endsWith("/")) return true;
   const rest = url.slice(prefix.length);
@@ -345,14 +377,38 @@ export async function crawlSource(
   // Every fetch attempt counts toward the maxPages budget, not only
   // successful pages: stubs, error responses and failed fetches all
   // increment attempts, and the worker loop stops at the budget.
+  // The budget counts fetches of pages not already stored. On a resumed
+  // crawl, stored pages are traversed for their links without spending
+  // the budget again, so an interrupted crawl can still reach new pages.
   let attempts = 0;
   let lastStart = 0;
-
-  async function fetchOne(url: string): Promise<void> {
-    attempts++;
+  // Request starts are reserved one at a time through this chain. Reading
+  // lastStart, sleeping, then writing it let two workers starting together
+  // sleep the same amount and start together, breaking the spacing.
+  let startGate: Promise<void> = Promise.resolve();
+  // The gate is held until the fetch actually starts (the caller releases
+  // it), so even a stall between reserving and fetching cannot let the
+  // next request start at the same moment.
+  async function reserveStart(): Promise<() => void> {
+    const previous = startGate;
+    let release: () => void = () => {};
+    startGate = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
     const wait = Math.max(0, lastStart + delayMs - Date.now());
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
     lastStart = Date.now();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      lastStart = Date.now();
+      release();
+    };
+  }
+
+  async function fetchOne(url: string): Promise<void> {
+    if (!hooks.alreadyHave?.has(url)) attempts++;
+    const releaseStart = await reserveStart();
 
     let html: string | null = null;
     let finalUrl = url;
@@ -373,16 +429,24 @@ export async function crawlSource(
       // directory's trailing slash, so the final page's links can
       // resolve against the directory they actually live in (K2).
       let currentRaw = rawForms.get(start) ?? start;
+      // The URL actually fetched. It starts as the normalised form, but a
+      // redirect target is fetched as given: normalisation strips the
+      // trailing slash from a directory URL, and fetching the slash-less
+      // form again would only redirect to the same slash form forever
+      // (nodejs.org/api and typescriptlang.org/docs both do this).
+      let fetchCurrent = start;
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
         // Every hop is re-checked against robots.txt, not just the
         // originally queued URL: a redirect into a disallowed path must
         // not be fetched either.
         if (!robots.allows(current)) return null;
-        const res = await fetch(current, {
+        const responsePromise = fetch(fetchCurrent, {
           headers: { "user-agent": USER_AGENT },
           signal: AbortSignal.timeout(20000),
           redirect: "manual",
         });
+        releaseStart();
+        const res = await responsePromise;
         if (res.status >= 300 && res.status < 400) {
           const location = res.headers.get("location");
           await res.body?.cancel().catch(() => {});
@@ -399,6 +463,11 @@ export async function crawlSource(
           if (!next || !withinAllowedPrefix(next, source.allowedPrefix)) return null;
           current = next;
           currentRaw = nextRaw;
+          const fetchUrl = new URL(nextRaw);
+          fetchUrl.hash = "";
+          fetchUrl.username = "";
+          fetchUrl.password = "";
+          fetchCurrent = fetchUrl.toString();
           continue;
         }
         if (!res.ok) return null;
@@ -416,11 +485,13 @@ export async function crawlSource(
     for (let attempt = 0; attempt < 2 && html === null; attempt++) {
       try {
         const result = await fetchValidated(url);
+        releaseStart();
         if (result === null) return;
         html = result.body;
         finalUrl = result.finalUrl;
         baseUrl = result.baseUrl;
       } catch (e) {
+        releaseStart();
         if (attempt === 1) {
           // A failure the retry could not fix must be diagnosable: log
           // the URL and the cause instead of vanishing into a count.
@@ -456,11 +527,12 @@ export async function crawlSource(
     if (storedFinals.has(finalUrl)) return;
     storedFinals.add(finalUrl);
     seen.add(finalUrl);
-    fetched++;
     // On a resumed run, pages already stored are traversed for their links
-    // but not stored twice. Pages are stored under their final validated
-    // URL (after any redirects), not the originally queued one.
+    // but not stored twice and do not count as fetched. Pages are stored
+    // under their final validated URL (after any redirects), not the
+    // originally queued one.
     if (!hooks.alreadyHave?.has(finalUrl)) {
+      fetched++;
       hooks.onPage?.({ url: finalUrl, source: source.name, title, headings, text });
     }
     hooks.onProgress?.(source.name, fetched, queue.length, attempts);
@@ -469,7 +541,7 @@ export async function crawlSource(
       // Bound queue and seen growth to the budget: once maxPages distinct
       // URLs are known, no further links are enqueued, because the
       // attempts budget could never fetch them anyway.
-      if (seen.size >= source.maxPages) break;
+      if (seen.size >= source.maxPages + (hooks.alreadyHave?.size ?? 0)) break;
       const n = normalizeUrl(link);
       if (!n || seen.has(n)) continue;
       if (!withinAllowedPrefix(n, source.allowedPrefix)) continue;
@@ -495,11 +567,18 @@ export async function crawlSource(
   let inFlight = 0;
   async function worker(): Promise<void> {
     for (;;) {
-      if (attempts >= source.maxPages || fetched >= source.maxPages) return;
+      if (fetched >= source.maxPages) return;
       const url = queue.shift();
       if (url === undefined) {
         if (inFlight === 0) return;
         await new Promise((r) => setTimeout(r, 5));
+        continue;
+      }
+      // New-page budget spent: drop this URL, but keep scanning the queue
+      // for stored pages whose links may still lead somewhere new. The
+      // in-flight check above ends the crawl once nothing can arrive.
+      if (!hooks.alreadyHave?.has(url) && attempts >= source.maxPages) {
+        if (inFlight === 0 && !queue.some((u) => hooks.alreadyHave?.has(u))) return;
         continue;
       }
       if (!robots.allows(url)) continue;

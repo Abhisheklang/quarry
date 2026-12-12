@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Self-contained minimal index: data/index.json is gitignored, so CI has
 // no index on disk. The server only needs a structurally valid one.
@@ -32,7 +33,7 @@ writeFileSync(
 
 async function startServer(port: number): Promise<ChildProcess> {
   const child = spawn(process.execPath, ["src/server.ts"], {
-    cwd: new URL("..", import.meta.url).pathname,
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
     env: { ...process.env, PORT: String(port), QUARRY_INDEX: INDEX },
     stdio: "ignore",
   });
@@ -90,7 +91,7 @@ test("/api/search honours the offset parameter (U1)", async () => {
   assert.equal(pastBody.results.length, 0);
 });
 
-test("page furniture: footer everywhere, required input, safe shortcut, mobile dashlink (U3, U4, U5, U7)", async () => {
+test("page furniture: footer everywhere, in-page empty-search hint, safe shortcut, mobile dashlink (U3, U4, U5, U7)", async () => {
   for (const path of ["/", "/search?q=promise", "/dashboard"]) {
     const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}${path}`);
     const html = await res.text();
@@ -101,7 +102,9 @@ test("page furniture: footer everywhere, required input, safe shortcut, mobile d
     assert.ok(html.includes("SELECT|BUTTON|A"), "the / shortcut must not steal keys from interactive elements (U4)");
   }
   const home = await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/`)).text();
-  assert.ok(home.includes("required"), "the home search input must be required so an empty search stays put (U5)");
+  assert.ok(!home.includes("required"), "no native validation popup: the input must not be required");
+  assert.ok(home.includes("novalidate"), "the form opts out of native validation");
+  assert.ok(home.includes("Type a word or two to search the index."), "an in-page hint replaces the popup");
 });
 
 test("pages ship a dark color scheme driven by CSS variables (U2)", async () => {
@@ -118,7 +121,7 @@ test("asset routes serve the exact asset bytes (R6)", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("content-type"), "image/png");
   const served = Buffer.from(await res.arrayBuffer());
-  const onDisk = readFileSync(new URL("../assets/logo.png", import.meta.url).pathname);
+  const onDisk = readFileSync(fileURLToPath(new URL("../assets/logo.png", import.meta.url)));
   assert.ok(served.equals(onDisk), "served logo must equal the file on disk");
 });
 
@@ -149,7 +152,7 @@ test("security headers present on a 404 response", async () => {
 
 test("an invalid PORT exits with a clear message instead of a NaN banner (K9)", () => {
   const result = spawnSync(process.execPath, ["src/server.ts"], {
-    cwd: new URL("..", import.meta.url).pathname,
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
     env: { ...process.env, PORT: "abc", QUARRY_INDEX: INDEX },
     encoding: "utf-8",
     timeout: 30000,
@@ -203,7 +206,7 @@ test("results-page source chips escape a crafted source name (Q-ADV-8)", async (
     }),
   );
   const child = spawn(process.execPath, ["src/server.ts"], {
-    cwd: new URL("..", import.meta.url).pathname,
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
     env: { ...process.env, PORT: "3419", QUARRY_INDEX: crafted },
     stdio: "ignore",
   });
@@ -251,4 +254,25 @@ test("normal-rate API requests pass and a burst beyond the limit gets 429", asyn
   assert.equal(ok + throttled, 120);
   // 5 normal + burst successes cannot exceed the 60 per minute limit.
   assert.ok(ok <= 55, `expected at most 55 burst 200s after 5 normal requests, got ${ok}`);
+});
+
+test("unknown source, empty query and fractional page get honest states", async () => {
+  const unknown = await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/search?q=promise&source=Foo`)).text();
+  assert.ok(unknown.includes("is not a source in this index"), "unknown source must be explained");
+  assert.ok(unknown.includes("in all sources"), "unknown source falls back to all sources");
+  const empty = await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/search?q=`)).text();
+  assert.ok(empty.includes("Type a word or two to search"), "empty query gets its own copy");
+  assert.ok(!empty.includes('No results for ""'), "empty query must not read as a failed search");
+  const fractional = await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/search?q=promise&page=1.5`)).text();
+  assert.ok(!fractional.includes("Page 1.5"), "fractional page must be floored");
+  const api = JSON.parse(await (await fetch(`http://127.0.0.1:${HEADERS_PORT}/api/search?q=promise&limit=2.5&offset=0.5`)).text());
+  assert.equal(api.results.length, 1);
+});
+
+test("404 page carries the shared footer and a search box", async () => {
+  const res = await fetch(`http://127.0.0.1:${HEADERS_PORT}/no-such-page`);
+  const html = await res.text();
+  assert.equal(res.status, 404);
+  assert.ok(html.includes("<footer>"), "404 must carry the shared footer");
+  assert.ok(html.includes('action="/search"'), "404 must offer a search box");
 });

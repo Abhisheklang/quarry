@@ -203,3 +203,18 @@ test("normalizeUrl strips fragments and tracking params", () => {
   assert.equal(normalizeUrl("ftp://example.com/file"), null);
   assert.equal(normalizeUrl("not a url"), null);
 });
+
+test("robots: an oversized file is parsed from its first bytes, not ignored", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response("User-agent: *\nDisallow: /private/\n" + "# padding\n".repeat(60000), {
+      status: 200,
+    })) as typeof fetch;
+  try {
+    const robots = await Robots.load("https://example.com");
+    assert.equal(robots.allows("https://example.com/private/page"), false);
+    assert.equal(robots.allows("https://example.com/public/page"), true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

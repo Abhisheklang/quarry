@@ -131,3 +131,9 @@ test("extractPage pulls title, main text, headings and links", () => {
     "relative link resolved against the page URL",
   );
 });
+
+test("tokenize folds accents and keeps single-letter languages", () => {
+  assert.deepEqual(tokenize("café"), tokenize("cafe"));
+  assert.ok(tokenize("the C language and R").includes("c"));
+  assert.ok(tokenize("the C language and R").includes("r"));
+});

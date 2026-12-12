@@ -12,14 +12,14 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT licence">
-  <img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen" alt="Node 22+">
+  <img src="https://img.shields.io/badge/node-%3E%3D22.18-brightgreen" alt="Node 22.18+">
 </p>
 
 ## Screenshots
 
 | Home | Search results |
 | --- | --- |
-| ![Quarry home page](docs/screenshots/home.png) | ![Search results for “how do promises work”](docs/screenshots/results.png) |
+| ![Quarry home page](docs/screenshots/home.png) | ![Search results for “fetch api”](docs/screenshots/results.png) |
 
 | Index dashboard | On a phone |
 | --- | --- |
@@ -50,21 +50,31 @@ Because using one and understanding one are different things. Quarry exists to a
 
 ## Quickstart
 
-Requires Node.js 22 or newer. There are no packages to install.
+Requires Node.js 22.18 or newer (the code runs TypeScript directly, which
+older Node 22 releases only did behind a flag). There are no packages to
+install.
+
+Start with one source, which is enough to search within a few minutes:
 
 ```bash
 git clone https://github.com/Abhisheklang/quarry.git
 cd quarry
 
-node src/crawl.ts --live  # crawl the corpus into data/pages.jsonl (resumable)
-node src/build-index.ts  # build data/index.json
-node src/server.ts       # serve on http://localhost:3000
+node src/crawl.ts Node.js  # crawl one source into data/pages.jsonl (resumable)
+node src/build-index.ts    # build data/index.json
+node src/server.ts         # serve on http://127.0.0.1:3000
 ```
 
-Then open <http://localhost:3000>, or query the API:
+The full corpus is the same with `node src/crawl.ts --live` in place of the
+one-source crawl. It fetches up to 4,900 pages with a politeness delay
+between requests to each host, so allow at least about 15 minutes, and
+often longer. The server binds to 127.0.0.1 by default; set `HOST` only if
+you mean to expose it beyond this machine.
+
+Then open <http://127.0.0.1:3000>, or query the API:
 
 ```bash
-curl "http://localhost:3000/api/search?q=how+do+promises+work"
+curl "http://127.0.0.1:3000/api/search?q=how+do+promises+work"
 ```
 
 ## The corpus
@@ -78,7 +88,7 @@ The corpus is a fixed allowlist. The crawler never leaves these prefixes:
 | TypeScript | `www.typescriptlang.org/docs/` | 700 pages |
 | React | `react.dev/` | 500 pages |
 
-Re-running `node src/crawl.ts --live` resumes: pages already stored are not stored twice. Live crawling always takes an explicit selection (source names or `--live`); a bare run fetches nothing, and `--dry-run` lists the selected sources without fetching. The index data (`data/`) is generated and intentionally not committed; the screenshots above are from a reference crawl run with exactly these settings.
+Re-running `node src/crawl.ts --live` resumes: pages already stored are traversed for their links, are not stored twice, and do not count against a source cap again. Live crawling always takes an explicit selection (source names or `--live`); a bare run fetches nothing, and `--dry-run` lists the selected sources without fetching. The index data (`data/`) is generated and intentionally not committed; the screenshots above are from a smaller crawl of the same four sources.
 
 ## How Quarry works: crawl, index, rank
 
@@ -98,8 +108,9 @@ src/
   crawl.ts        crawl CLI with the frozen source list
   engine.ts       inverted index, BM25 search, snippets, stats
   build-index.ts  index build CLI
+  pages-file.ts   shared reader for data/pages.jsonl
   server.ts       web service: search UI, results, API, dashboard
-test/             node:test suites for text, crawler, robots, engine, server and the crawl CLI
+test/             node:test suites for text, crawler, robots, engine, server, the crawl CLI and the index builder
 assets/           logo (SVG + PNG) and its generator script (needs Pillow: pip install -r assets/requirements.txt)
 docs/             architecture notes, screenshots, demo recording
 ```

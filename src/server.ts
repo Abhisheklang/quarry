@@ -4,11 +4,14 @@
 //   PORT=3000 node src/server.ts
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { search, stats, type Index } from "./engine.ts";
+import { tokenize } from "./text.ts";
 
 const INDEX_PATH =
-  process.env.QUARRY_INDEX ?? new URL("../data/index.json", import.meta.url).pathname;
+  process.env.QUARRY_INDEX ?? fileURLToPath(new URL("../data/index.json", import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
+const HOST = process.env.HOST ?? "127.0.0.1";
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) {
   console.error(
     `Invalid PORT "${process.env.PORT}": expected an integer between 0 and 65535.`,
@@ -31,16 +34,30 @@ for (const [route, file, type] of [
   ["/assets/favicon.png", "favicon.png", "image/png"],
   ["/assets/logo.svg", "logo.svg", "image/svg+xml"],
 ] as const) {
-  const path = new URL(`../assets/${file}`, import.meta.url).pathname;
+  const path = fileURLToPath(new URL(`../assets/${file}`, import.meta.url));
   if (existsSync(path)) ASSETS[route] = { type, body: readFileSync(path) };
 }
 
-const index = JSON.parse(readFileSync(INDEX_PATH, "utf-8")) as Index;
+let index: Index;
+try {
+  index = JSON.parse(readFileSync(INDEX_PATH, "utf-8")) as Index;
+  if (
+    !Array.isArray(index.docs) ||
+    typeof index.postings !== "object" || index.postings === null ||
+    typeof index.sources !== "object" || index.sources === null ||
+    typeof index.avgLen !== "number"
+  ) {
+    throw new Error("index file does not have the expected shape");
+  }
+} catch (err) {
+  console.error(
+    `Could not read the index at ${INDEX_PATH}: ${err instanceof Error ? err.message : String(err)}\n` +
+      `Rebuild it with:\n  node src/build-index.ts`,
+  );
+  process.exit(1);
+}
 const indexSizeMb = Number((statSync(INDEX_PATH).size / 1_000_000).toFixed(1));
 const info = stats(index);
-console.log(
-  `Quarry: ${info.documents} docs, ${info.terms} terms, index ${indexSizeMb} MB, http://localhost:${PORT}`,
-);
 
 // ---------- helpers ----------
 
@@ -59,10 +76,23 @@ function snippetHtml(snippet: string): string {
 function prettyUrl(url: string): string {
   try {
     const u = new URL(url);
-    const parts = u.pathname.split("/").filter(Boolean).slice(-2);
-    return `${u.hostname} › ${parts.join(" › ")}`;
+    const parts = u.pathname.split("/").filter(Boolean).slice(-2).map((part) => {
+      try { return decodeURIComponent(part); } catch { return part; }
+    });
+    return parts.length ? `${u.hostname} › ${parts.join(" › ")}` : u.hostname;
   } catch {
     return url;
+  }
+}
+
+// Result links come from index data: only web URLs may become hrefs, so a
+// crafted index cannot smuggle a javascript: link into the results page.
+function safeHref(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? url : "#";
+  } catch {
+    return "#";
   }
 }
 
@@ -127,6 +157,8 @@ main.home,.wrap{animation:fadein .18s ease-out}
 .home .stats b{color:var(--ink)}
 .sources-line{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:10px}
 .pill{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:13px;color:var(--muted)}
+.search-hint{color:var(--amber-dark);font-size:14px;margin:12px 0 0;text-align:center}
+.notice{background:var(--amber-soft);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:14px 0 4px;font-size:14px;color:var(--body)}
 footer{margin-top:44px;color:var(--muted);font-size:13px;text-align:center;line-height:1.8}
 footer a{color:var(--amber-dark);text-decoration:none}
 .gh-link{display:inline-flex;color:var(--muted);text-decoration:none}
@@ -176,7 +208,7 @@ mark{background:var(--mark);color:inherit;padding:0 1px;border-radius:2px}
 .dash-head{display:flex;align-items:center;gap:12px;margin:22px 0 4px}
 .dash-head .badge{width:44px;height:44px;border-radius:11px}
 .dash-head h1{font-size:26px;margin:0;letter-spacing:-.5px}
-@media (max-width:560px){ .wordmark{font-size:38px} .result h3{font-size:18px} }
+@media (max-width:560px){ .wordmark{font-size:38px} .result h3{font-size:18px} .topbar{gap:8px;padding:10px 12px} .topbar .mini{display:none} .topbar .searchbox{min-width:0} .topbar .dashlink{font-size:13px} .bar-row{grid-template-columns:82px 1fr 44px} }
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
   *,*::before,*::after{animation-duration:.01ms !important;animation-delay:0ms !important;transition-duration:.01ms !important}
@@ -198,7 +230,16 @@ function pageShell(title: string, body: string): string {
 // Interaction feedback: a submitted search always answers back, and "/"
 // jumps to the search box from anywhere on the page.
 document.querySelectorAll("form.searchbox").forEach((form) => {
-  form.addEventListener("submit", () => {
+  const input = form.querySelector('input[name="q"]');
+  const hint = document.getElementById(form.dataset.hint || "");
+  input?.addEventListener("input", () => { if (hint) hint.hidden = true; });
+  form.addEventListener("submit", (e) => {
+    if (!input || !input.value.trim()) {
+      e.preventDefault();
+      if (hint) hint.hidden = false;
+      input?.focus();
+      return;
+    }
     const btn = form.querySelector("button");
     if (btn) {
       btn.textContent = "Searching…";
@@ -226,24 +267,23 @@ function homePage(): string {
   <img class="badge" src="/assets/logo.png" alt="Quarry logo">
   <h1 class="wordmark">Quarry</h1>
   <p class="tagline">Search developer documentation.</p>
-  <form class="searchbox" action="/search" method="get" role="search">
-    <input name="q" type="search" placeholder="Try: how do promises work" autofocus required aria-label="Search query">
+  <form class="searchbox" action="/search" method="get" role="search" novalidate data-hint="home-hint">
+    <input name="q" type="search" placeholder="Try: how do promises work" autofocus aria-label="Search query" aria-describedby="home-hint">
     <button type="submit">Search</button>
   </form>
+  <p class="search-hint" id="home-hint" role="status" hidden>Type a word or two to search the index.</p>
   <div class="stats">
     <b>${info.documents.toLocaleString()}</b> pages indexed · <b>${info.terms.toLocaleString()}</b> terms
     <div class="sources-line">${SOURCE_NAMES.map((s) => `<span class="pill">${esc(s)} · ${(info.sources[s] ?? 0).toLocaleString()}</span>`).join("")}</div>
   </div>
-  <footer>
-    <a href="/dashboard">Index dashboard</a> · <a href="/api/stats">API</a> · ${GITHUB_LINK}
-  </footer>
+  ${siteFooter()}
 </main>`;
   return pageShell("Quarry: search developer documentation", body);
 }
 
 const PAGE_SIZE = 10;
 
-function resultsPage(q: string, source: string, page = 1): string {
+function resultsPage(q: string, source: string, page = 1, notice = ""): string {
   let outcome = search(index, q, {
     limit: PAGE_SIZE,
     offset: (page - 1) * PAGE_SIZE,
@@ -270,7 +310,7 @@ function resultsPage(q: string, source: string, page = 1): string {
       (r, i) => `
 <article class="result" style="animation-delay:${Math.min(i * 25, 200)}ms">
   <div class="urlrow"><span class="srcbadge">${esc(r.source)}</span><span class="url">${esc(prettyUrl(r.url))}</span></div>
-  <h3><a href="${esc(r.url)}">${esc(r.title)}</a></h3>
+  <h3><a href="${esc(safeHref(r.url))}">${esc(r.title)}</a></h3>
   <p>${snippetHtml(r.snippet)}</p>
 </article>`,
     )
@@ -279,17 +319,21 @@ function resultsPage(q: string, source: string, page = 1): string {
 <header class="topbar">
   <a href="/"><img class="badge" src="/assets/logo.png" alt="Quarry"></a>
   <a class="mini" href="/">Quarry</a>
-  <form class="searchbox" action="/search" method="get" role="search">
-    <input name="q" type="search" value="${esc(q)}" required aria-label="Search query">
+  <form class="searchbox" action="/search" method="get" role="search" novalidate data-hint="results-hint">
+    <input name="q" type="search" value="${esc(q)}" aria-label="Search query" aria-describedby="results-hint">
     ${source ? `<input type="hidden" name="source" value="${esc(source)}">` : ""}
     <button type="submit">Search</button>
   </form>
   <a class="dashlink" href="/dashboard">Index dashboard</a>
 </header>
 <div class="wrap">
+  <p class="search-hint" id="results-hint" role="status" hidden>Type a word or two to search the index.</p>
+  ${notice ? `<p class="notice">${esc(notice)}</p>` : ""}
   ${sourceChips(source, q)}
   <p class="resultline">About ${outcome.total.toLocaleString()} results (${outcome.timeMs < 1000 ? `${outcome.timeMs} ms` : `${(outcome.timeMs / 1000).toFixed(2)} seconds`}) in ${source ? esc(source) : "all sources"}</p>
-  ${outcome.results.length ? items : `<div class="empty"><h2>No results for “${esc(q)}”</h2><p>Quarry only answers from pages its crawler actually fetched. Try different words, or check the <a href="/dashboard">index dashboard</a> to see what the corpus covers.</p></div>`}
+  ${outcome.results.length ? items : tokenize(q).length === 0
+    ? `<div class="empty"><h2>Type a word or two to search</h2><p>That search had no searchable words in it. Try something like <a href="/search?q=how+do+promises+work">how do promises work</a>.</p></div>`
+    : `<div class="empty"><h2>No results for “${esc(q)}”</h2><p>Quarry only answers from pages its crawler actually fetched. Try different words${source ? `, or <a href="/search?q=${encodeURIComponent(q)}">search all sources</a>` : ""}, or check the <a href="/dashboard">index dashboard</a> to see what the corpus covers.</p></div>`}
   ${pager}
   ${siteFooter()}
 </div>`;
@@ -297,11 +341,11 @@ function resultsPage(q: string, source: string, page = 1): string {
 }
 
 function dashboardPage(): string {
-  const max = Math.max(...Object.values(info.sources));
+  const max = Math.max(0, ...Object.values(info.sources));
   const bars = Object.entries(info.sources)
     .map(
       ([name, count]) => `
-<div class="bar-row"><span>${esc(name)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.round((count / max) * 100)}%"></div></div><span class="n">${count.toLocaleString()}</span></div>`,
+<div class="bar-row"><span>${esc(name)}</span><div class="bar-track"><div class="bar-fill" style="width:${max > 0 ? Math.round((count / max) * 100) : 0}%"></div></div><span class="n">${count.toLocaleString()}</span></div>`,
     )
     .join("");
   const terms = info.topTerms
@@ -319,9 +363,9 @@ function dashboardPage(): string {
     <div class="card"><div class="num">${info.avgDocLength.toLocaleString()}</div><div class="lbl">avg tokens / page</div></div>
     <div class="card"><div class="num">${indexSizeMb} MB</div><div class="lbl">index size on disk</div></div>
   </div>
-  <section class="panel"><h2>Pages by source</h2>${bars}</section>
-  <section class="panel"><h2>Most widespread terms</h2><div class="terms">${terms}</div>
-  <p style="color:var(--muted);font-size:13px;margin:14px 0 0">Number = in how many pages the term appears. Index built ${esc(new Date(info.builtAt).toUTCString())}.</p></section>
+  <section class="panel"><h2>Pages by source</h2>${bars || `<p style="color:var(--muted);margin:0">No pages in this index yet. Run the crawl, then rebuild the index.</p>`}</section>
+  <section class="panel"><h2>Most widespread terms (stemmed)</h2><div class="terms">${terms}</div>
+  <p style="color:var(--muted);font-size:13px;margin:14px 0 0">Terms are shown in their stemmed form, the form the index stores. Number = in how many pages the term appears.${Number.isNaN(Date.parse(info.builtAt)) ? "" : ` Index built ${esc(new Date(info.builtAt).toUTCString())}.`}</p></section>
   <p><a href="/" style="color:var(--amber-dark);text-decoration:none">← Back to search</a></p>
   ${siteFooter()}
 </div>`;
@@ -428,9 +472,14 @@ function route(req: IncomingMessage, res: ServerResponse): void {
   if (url.pathname === "/") return send(200, "text/html; charset=utf-8", homePage());
   if (url.pathname === "/search") {
     const q = url.searchParams.get("q") ?? "";
-    const source = url.searchParams.get("source") ?? "";
-    const page = Math.max(1, Number(url.searchParams.get("page") ?? 1) || 1);
-    return send(200, "text/html; charset=utf-8", resultsPage(q, source, page));
+    const requestedSource = url.searchParams.get("source") ?? "";
+    const knownSource = !requestedSource || SOURCE_NAMES.includes(requestedSource);
+    const source = knownSource ? requestedSource : "";
+    const notice = knownSource
+      ? ""
+      : `"${requestedSource}" is not a source in this index, so all sources were searched instead.`;
+    const page = Math.max(1, Math.floor(Number(url.searchParams.get("page") ?? 1)) || 1);
+    return send(200, "text/html; charset=utf-8", resultsPage(q, source, page, notice));
   }
   if (url.pathname === "/dashboard") {
     return send(200, "text/html; charset=utf-8", dashboardPage());
@@ -438,8 +487,8 @@ function route(req: IncomingMessage, res: ServerResponse): void {
   if (url.pathname === "/api/search") {
     const q = url.searchParams.get("q") ?? "";
     const source = url.searchParams.get("source") ?? undefined;
-    const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit") ?? 10) || 10));
-    const offset = Math.max(0, Number(url.searchParams.get("offset") ?? 0) || 0);
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(url.searchParams.get("limit") ?? 10)) || 10));
+    const offset = Math.max(0, Math.floor(Number(url.searchParams.get("offset") ?? 0)) || 0);
     const outcome = search(index, q, { limit, offset, source });
     return send(
       200,
@@ -453,7 +502,21 @@ function route(req: IncomingMessage, res: ServerResponse): void {
   const asset = ASSETS[url.pathname];
   if (asset) return send(200, asset.type, asset.body);
   if (url.pathname === "/health") return send(200, "application/json", `{"ok":true}`);
-  return send(404, "text/html; charset=utf-8", pageShell("Not found - Quarry", `<div class="wrap"><div class="empty"><h2>404</h2><p>That page is not here. <a href="/">Back to search</a></p></div></div>`));
+  return send(404, "text/html; charset=utf-8", pageShell("Not found - Quarry", `<div class="wrap"><div class="empty"><h2>404</h2><p>That page is not here.</p><form class="searchbox" action="/search" method="get" role="search" novalidate data-hint="notfound-hint" style="margin-top:16px"><input name="q" type="search" placeholder="Search the index" aria-label="Search query" aria-describedby="notfound-hint"><button type="submit">Search</button></form><p class="search-hint" id="notfound-hint" role="status" hidden>Type a word or two to search the index.</p></div>${siteFooter()}</div>`));
 }
 
-server.listen(PORT);
+server.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`Port ${PORT} is already in use. Stop the other server, or pick another port: PORT=3001 node src/server.ts`);
+  } else {
+    console.error(`Could not start the server on ${HOST}:${PORT}: ${err.message}`);
+  }
+  process.exit(1);
+});
+server.listen(PORT, HOST, () => {
+  const address = server.address();
+  const boundPort = typeof address === "object" && address ? address.port : PORT;
+  console.log(
+    `Quarry: ${info.documents} docs, ${info.terms} terms, index ${indexSizeMb} MB, http://${HOST}:${boundPort}`,
+  );
+});

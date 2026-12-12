@@ -11,6 +11,7 @@
 // crawling now always takes an explicit selection, either source names
 // or --live.
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { crawlSource, type Source } from "./crawler.ts";
 import { readPagesJsonl } from "./pages-file.ts";
 
@@ -42,7 +43,7 @@ export const SOURCES: Source[] = [
   },
 ];
 
-const OUT = new URL("../data/pages.jsonl", import.meta.url).pathname;
+const OUT = fileURLToPath(new URL("../data/pages.jsonl", import.meta.url));
 
 export interface CliSelection {
   sources: Source[];
@@ -122,7 +123,7 @@ async function main(): Promise<void> {
   }
   const sources = selection.sources;
 
-  mkdirSync(new URL("../data", import.meta.url).pathname, { recursive: true });
+  mkdirSync(fileURLToPath(new URL("../data", import.meta.url)), { recursive: true });
   const alreadyHave = new Set<string>();
   if (existsSync(OUT)) {
     for (const page of readPagesJsonl(OUT)) alreadyHave.add(page.url);
@@ -145,7 +146,7 @@ async function main(): Promise<void> {
         }
       },
     });
-    console.log(`== ${source.name}: ${n} pages fetched ==`);
+    console.log(`== ${source.name}: ${n} new pages fetched ==`);
   }
   console.log(
     `\ndone: ${stored} new pages stored in ${((Date.now() - started) / 60000).toFixed(1)} min -> ${OUT}`,
@@ -154,6 +155,6 @@ async function main(): Promise<void> {
 
 // Run only as the CLI entry point, so tests can import parseArgs and
 // SOURCES without starting a crawl.
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }

@@ -114,33 +114,78 @@ export interface SearchOutcome {
   results: Result[];
 }
 
+// Length-preserving fold for snippet matching: accents are stripped and
+// case is lowered one character at a time, so an index into the folded
+// copy is the same index in the original text (cafe matches the accented
+// spelling in a page, and the highlight wraps the original word).
+function foldForSearch(text: string): string {
+  if (!/[^\x00-\x7F]/.test(text)) return text.toLowerCase();
+  let out = "";
+  for (const ch of text) {
+    const folded = ch.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    out += folded.length === ch.length ? folded : ch.toLowerCase();
+  }
+  return out;
+}
+
 function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
-  const lower = doc.text.toLowerCase();
+  // Terms are tried longest first in one combined pattern, so overlapping
+  // terms (java inside javascript) match once as the longest word and the
+  // highlight markers can never nest.
+  const ordered = [...queryTerms].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(`[a-z0-9]*(?:${ordered.join("|")})[a-z0-9]*`, "gi");
+  // Fast native fold for finding the anchor in a long page. Accents before
+  // the match can shift this index by a few characters, which only moves
+  // the snippet window slightly; highlighting below re-folds the short
+  // snippet exactly, character by character.
+  const folded = doc.text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  // Anchor on the densest cluster of matches, not simply the earliest:
+  // navigation lists at the top of a page mention many terms once, and a
+  // snippet cut there shows the menu instead of the content.
+  const matches = [...folded.matchAll(pattern)].slice(0, 120);
   let at = -1;
-  for (const term of queryTerms) {
-    const re = new RegExp(`[a-z0-9]*${term}[a-z0-9]*`, "i");
-    const m = lower.match(re);
-    if (m && m.index !== undefined) {
-      at = m.index;
-      break;
-    }
+  let bestScore = -1;
+  for (const m of matches) {
+    if (m.index === undefined) continue;
+    const windowStart = Math.max(0, m.index - 70);
+    const windowEnd = m.index + 140;
+    const inWindow = matches.filter(
+      (other) => other.index !== undefined && other.index >= windowStart && other.index < windowEnd,
+    );
+    const distinct = new Set(inWindow.map((other) => other[0].toLowerCase())).size;
+    const score = distinct * 10 + Math.min(9, inWindow.length);
+    if (score > bestScore) { bestScore = score; at = m.index; }
   }
   if (at < 0) at = 0;
-  const start = Math.max(0, at - 70);
-  const end = Math.min(doc.text.length, at + 140);
-  let snippet = doc.text.slice(start, end).trim();
+  let start = Math.max(0, at - 70);
+  let end = Math.min(doc.text.length, at + 140);
+  // Do not cut words in half at the window edges when a space is near.
+  if (start > 0) {
+    const space = doc.text.indexOf(" ", start);
+    if (space > start && space < at) start = space + 1;
+  }
+  if (end < doc.text.length) {
+    const space = doc.text.lastIndexOf(" ", end);
+    if (space > at) end = space;
+  }
+  let snippet = doc.text.slice(start, end);
+  snippet = snippet.trim();
   // Neutralize ** pairs that are literally in the page text (markdown
   // documentation is full of them): a zero-width space between the two
   // asterisks keeps them from pairing up with the genuine match markers
-  // added below and rendering as highlights.
+  // added below and rendering as highlights. The replacement is the same
+  // length, so folded-match offsets below stay aligned.
   snippet = snippet.replace(/\*\*/g, "*\u200b*");
-  for (const term of queryTerms) {
-    snippet = snippet.replace(
-      new RegExp(`([a-z0-9]*${term}[a-z0-9]*)`, "gi"),
-      "**$1**",
-    );
+  const foldedSnippet = foldForSearch(snippet);
+  let highlighted = "";
+  let cursor = 0;
+  for (const m of foldedSnippet.matchAll(pattern)) {
+    if (m.index === undefined) continue;
+    highlighted += snippet.slice(cursor, m.index) + "**" + snippet.slice(m.index, m.index + m[0].length) + "**";
+    cursor = m.index + m[0].length;
   }
-  return (start > 0 ? "…" : "") + snippet + (end < doc.text.length ? "…" : "");
+  highlighted += snippet.slice(cursor);
+  return (start > 0 ? "\u2026" : "") + highlighted + (end < doc.text.length ? "\u2026" : "");
 }
 
 export function search(
@@ -149,8 +194,8 @@ export function search(
   opts: { limit?: number; offset?: number; source?: string | undefined } = {},
 ): SearchOutcome {
   const started = performance.now();
-  const limit = opts.limit ?? 10;
-  const offset = Math.max(0, opts.offset ?? 0);
+  const limit = Math.max(0, Math.floor(opts.limit ?? 10) || 0);
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0) || 0);
   const terms = [...new Set(tokenize(query))];
   if (terms.length === 0) {
     return { total: 0, timeMs: 0, results: [] };
@@ -173,7 +218,8 @@ export function search(
       if (opts.source && doc.source !== opts.source) continue;
       const tf = positions.length;
       const dl = doc.len;
-      const denom = tf + K1 * (1 - B + (B * dl) / index.avgLen);
+      const avgLen = index.avgLen > 0 ? index.avgLen : Math.max(dl, 1);
+      const denom = tf + K1 * (1 - B + (B * dl) / avgLen);
       scores.set(docId, (scores.get(docId) ?? 0) + idf * ((tf * (K1 + 1)) / denom));
     }
   }
@@ -216,7 +262,7 @@ export function stats(index: Index): IndexStats {
   return {
     documents: index.docs.length,
     terms: Object.keys(index.postings).length,
-    avgDocLength: Math.round(index.avgLen),
+    avgDocLength: Math.round(index.avgLen > 0 ? index.avgLen : 0),
     sources: index.sources,
     builtAt: index.builtAt,
     topTerms,

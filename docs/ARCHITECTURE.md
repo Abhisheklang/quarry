@@ -22,6 +22,7 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
   with RFC 9309 wildcards, and the longest matching rule wins (an `Allow` wins
   a tie). A missing file or a 4xx response means no restrictions; a 5xx
   response or an unreachable file means the origin is not crawled at all.
+  An oversized file is parsed from its first 512 KB instead of ignored.
 - **Politeness**: request *starts* to a host are spaced by a minimum delay
   (200 ms default) across all workers; per-host concurrency is 2. The crawler
   identifies itself as `QuarryBot/1.0`.
@@ -31,8 +32,9 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
   Pages under 200 characters of extracted text are treated as stubs and
   dropped.
 - **Storage**: pages are appended to `data/pages.jsonl` as they are fetched,
-  so an interrupted crawl keeps its progress; a re-run skips storing pages it
-  already has.
+  so an interrupted crawl keeps its progress; a re-run traverses pages it
+  already has for their links, without storing them again or counting them
+  against the source cap a second time.
 - **Two extraction lessons baked in**: `href` attributes may be unquoted
   (Node.js docs): the link pattern accepts quoted and unquoted forms; and
   relative links resolve against the page's *final* URL after redirects,
@@ -47,7 +49,9 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
 
 ## The index (`src/engine.ts`)
 
-- **Tokenising**: lowercase, split on non-alphanumerics, drop a 91-word
+- **Tokenising**: accents are folded (so an accented word matches its plain
+  spelling), then lowercase, split on non-alphanumerics, keep single letters
+  such as the C and R languages, drop a 91-word
   stopword list, then a light suffix stemmer (plurals, `-ing`, `-ed`, `-ly`,
   silent final `-e`, doubled-consonant collapse). The stemmer's job is
   *consistency*: `promise`, `promises` and `promising` all become `promis`
@@ -86,8 +90,9 @@ sum over query terms. Properties worth knowing:
 
 ## Snippets
 
-The first query-term match in the stored text anchors a ~210-character
-window; matched words are wrapped in `**…**` by the engine and rendered as
+The densest cluster of query-term matches in the stored text anchors a
+~210-character window, so a navigation list at the top of a page does not
+become the snippet; matched words are wrapped in `**…**` by the engine and rendered as
 `<mark>` by the server.
 
 ## Limitations, stated plainly

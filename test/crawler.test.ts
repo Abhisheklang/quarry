@@ -27,6 +27,9 @@ test("withinAllowedPrefix requires a path boundary after a slash-less prefix", (
   // A trailing-slash prefix behaves as a plain prefix, as before.
   assert.equal(withinAllowedPrefix("https://example.com/docs/a", "https://example.com/docs/"), true);
   assert.equal(withinAllowedPrefix("https://example.com/other", "https://example.com/docs/"), false);
+  // The slash-less directory itself is inside a trailing-slash prefix.
+  assert.equal(withinAllowedPrefix("https://nodejs.org/api", "https://nodejs.org/api/"), true);
+  assert.equal(withinAllowedPrefix("https://nodejs.org/apis", "https://nodejs.org/api/"), false);
 });
 
 test("readBodyCapped returns a small body in full", async () => {
@@ -340,6 +343,78 @@ test("crawlSource stores a direct 200 response under its own URL", async () => {
   const restore = stubFetch(
     () => new Response(DOC_HTML, { headers: { "content-type": "text/html" } }),
   );
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    assert.equal(fetched, 1);
+    assert.equal(pages[0]?.url, "https://example.com/docs");
+  } finally {
+    restore();
+  }
+});
+
+test("crawlSource spaces request starts even when workers start together", async () => {
+  const starts: number[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    starts.push(Date.now());
+    if (url === "https://example.com/docs") {
+      const links = [1, 2, 3].map((i) => `<a href="/docs/leaf${i}">l${i}</a>`).join("");
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p>${links}</main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    await crawlSource(DOC_SOURCE, {}, { delayMs: 60, concurrency: 2 });
+    assert.equal(starts.length, 4);
+    for (let i = 1; i < starts.length; i++) {
+      assert.ok((starts[i] ?? 0) - (starts[i - 1] ?? 0) >= 50, `starts too close: ${starts}`);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a resumed crawl does not spend its cap re-traversing stored pages", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p><a href="/docs/a">a</a><a href="/docs/b">b</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const source: Source = { ...DOC_SOURCE, maxPages: 2 };
+    const fetched = await crawlSource(
+      source,
+      {
+        alreadyHave: new Set(["https://example.com/docs", "https://example.com/docs/a"]),
+        onPage: (p) => pages.push(p),
+      },
+      { delayMs: 0, concurrency: 2 },
+    );
+    assert.equal(fetched, 1);
+    assert.deepEqual(pages.map((p) => p.url), ["https://example.com/docs/b"]);
+  } finally {
+    restore();
+  }
+});
+
+test("crawlSource follows a redirect to the slash form of a directory seed", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs/") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(null, { status: 301, headers: { location: "/docs/" } });
+  });
   try {
     const pages: CrawledPage[] = [];
     const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
