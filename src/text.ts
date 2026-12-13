@@ -144,11 +144,22 @@ export function decodeEntities(s: string): string {
   );
 }
 
+// One headed section of a page: the fragment id a browser jumps to, the
+// heading text, and where that heading starts in the extracted text.
+// Search uses the offset to tell which section a match sits in, so a
+// result link can land on the section instead of the top of a long page.
+export interface PageSection {
+  id: string;
+  heading: string;
+  offset: number;
+}
+
 export interface ExtractedPage {
   title: string;
   headings: string;
   text: string;
   links: string[];
+  sections: PageSection[];
 }
 
 function stripTags(html: string): string {
@@ -184,7 +195,45 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
   let hm: RegExpExecArray | null;
   while ((hm = hRe.exec(body)) !== null) headingParts.push(stripTags(hm[1] ?? ""));
 
-  const text = stripTags(body);
+  // Sections: h2 to h5 headings carrying a fragment id, either on the
+  // heading itself or on an anchor inside it. A marker is planted at
+  // each such heading before flattening, because searching the flat
+  // text for the heading words lands on the table of contents, which
+  // repeats every heading before the content starts. The marker gives
+  // the true offset; markers are removed from the final text and the
+  // offsets adjusted for the ones before them.
+  const rawSections: { id: string; heading: string }[] = [];
+  const marked = body.replace(
+    /<h([2-5])([^>]*)>([\s\S]*?)<\/h\1>/gi,
+    (whole, _level: string, attrs: string, inner: string) => {
+      const idMatch =
+        attrs.match(/\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i) ??
+        inner.match(/<a\s[^>]*?\b(?:id|name)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+      const id = idMatch?.[1] ?? idMatch?.[2] ?? idMatch?.[3];
+      const heading = stripTags(inner).replace(/[#¶§]+$/, "").trim();
+      if (!id || !heading) return whole;
+      const marker = `\u0001${rawSections.length}\u0002`;
+      rawSections.push({ id, heading });
+      return `${marker}${whole}`;
+    },
+  );
+  const markedText = stripTags(marked);
+  const sections: PageSection[] = [];
+  let removed = 0;
+  for (let i = 0; i < rawSections.length; i++) {
+    const marker = `\u0001${i}\u0002`;
+    const at = markedText.indexOf(marker);
+    const raw = rawSections[i];
+    if (at < 0 || !raw) continue;
+    sections.push({ id: raw.id, heading: raw.heading, offset: at - removed });
+    removed += marker.length;
+  }
+  const text = markedText.replace(/\u0001\d+\u0002/g, "");
+  // A marker can sit just before the space that flattening left in
+  // front of the heading; step over it so the offset is the heading.
+  for (const sec of sections) {
+    while (text[sec.offset] === " ") sec.offset++;
+  }
 
   const links: string[] = [];
   // href may be double-quoted, single-quoted, or unquoted (Node.js docs
@@ -200,7 +249,7 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
       // not a usable URL, skip
     }
   }
-  return { title, headings: headingParts.join(" "), text, links };
+  return { title, headings: headingParts.join(" "), text, links, sections };
 }
 
 // Light suffix stemmer. Retrieval needs consistency, not beauty: promise,

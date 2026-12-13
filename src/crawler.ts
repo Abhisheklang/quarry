@@ -1,7 +1,7 @@
 // The Quarry crawler: robots.txt aware, per-host politeness delays, small
 // per-host concurrency, breadth-first inside an allowlisted path prefix.
 // Written for this project, with no crawl libraries.
-import { extractPage } from "./text.ts";
+import { extractPage, type PageSection } from "./text.ts";
 
 export interface CrawledPage {
   url: string;
@@ -9,6 +9,9 @@ export interface CrawledPage {
   title: string;
   headings: string;
   text: string;
+  // Optional so pages files written before sections existed still load;
+  // those pages simply link to the top until they are recrawled.
+  sections?: PageSection[];
 }
 
 export const USER_AGENT =
@@ -520,7 +523,7 @@ export async function crawlSource(
       );
       return;
     }
-    const { title, headings, text, links } = extracted;
+    const { title, headings, text, links, sections } = extracted;
     if (text.length < 200) return; // a stub or redirect shell, not a document
     // Redirect aliasing: another queued URL already landed on this final
     // URL in this crawl. Do not count or store the same page twice.
@@ -533,7 +536,7 @@ export async function crawlSource(
     // originally queued one.
     if (!hooks.alreadyHave?.has(finalUrl)) {
       fetched++;
-      hooks.onPage?.({ url: finalUrl, source: source.name, title, headings, text });
+      hooks.onPage?.({ url: finalUrl, source: source.name, title, headings, text, sections });
     }
     hooks.onProgress?.(source.name, fetched, queue.length, attempts);
 

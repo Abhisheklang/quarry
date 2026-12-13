@@ -64,3 +64,33 @@ test("readPagesJsonl skips wrong-shape lines and reports their line numbers (K10
     );
   }
 });
+
+test("readPagesJsonl keeps valid sections and drops malformed ones", () => {
+  const dir = mkdtempSync(join(tmpdir(), "quarry-pages-test-"));
+  const file = join(dir, "pages.jsonl");
+  const withSections = JSON.stringify({
+    url: "https://example.com/a",
+    source: "test",
+    title: "T",
+    headings: "",
+    text: "body",
+    sections: [
+      { id: "setup", heading: "Setup", offset: 0 },
+      { id: 7, heading: "Bad", offset: 3 },
+      { id: "later", heading: "Later", offset: "far" },
+      null,
+    ],
+  });
+  const legacy = JSON.stringify({
+    url: "https://example.com/b",
+    source: "test",
+    title: "T",
+    headings: "",
+    text: "body",
+  });
+  writeFileSync(file, [withSections, legacy].join("\n"));
+  const pages = readPagesJsonl(file);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(pages[0]?.sections, [{ id: "setup", heading: "Setup", offset: 0 }]);
+  assert.equal(pages[1]?.sections, undefined);
+});

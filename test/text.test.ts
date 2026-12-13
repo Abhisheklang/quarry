@@ -137,3 +137,23 @@ test("tokenize folds accents and keeps single-letter languages", () => {
   assert.ok(tokenize("the C language and R").includes("c"));
   assert.ok(tokenize("the C language and R").includes("r"));
 });
+
+test("extractPage captures section ids and offsets in text order", () => {
+  const html = `<html><head><title>Errors</title></head><body><main>
+  <h1>Errors</h1><p>Intro about errors in general terms here.</p>
+  <h2 id="common-errors">Common errors</h2><p>Things break in known ways.</p>
+  <h3><a id="err_socket_closed" href="#err_socket_closed"></a>Socket closed</h3>
+  <p>The socket closed before the reply arrived.</p>
+  <h2>No anchor here</h2><p>Plain section without an id.</p>
+  </main></body></html>`;
+  const page = extractPage(html, "https://docs.example/errors");
+  assert.deepEqual(
+    page.sections.map((s) => s.id),
+    ["common-errors", "err_socket_closed"],
+  );
+  const socket = page.sections[1];
+  assert.ok(socket);
+  assert.equal(socket.heading, "Socket closed");
+  assert.ok(page.text.slice(socket.offset).startsWith("Socket closed"));
+  assert.ok((page.sections[0]?.offset ?? 0) < socket.offset);
+});

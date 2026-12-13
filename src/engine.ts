@@ -1,6 +1,6 @@
 // The Quarry engine: inverted index with positions + BM25 ranking +
 // snippet generation. Written for this project, with no search libraries.
-import { tokenize } from "./text.ts";
+import { tokenize, type PageSection } from "./text.ts";
 import type { CrawledPage } from "./crawler.ts";
 
 export interface IndexedDoc {
@@ -9,6 +9,10 @@ export interface IndexedDoc {
   title: string;
   text: string;
   len: number; // token count of the indexed stream
+  // Headed sections with fragment ids, when the crawl captured them.
+  // Absent on indexes built before sections existed; those results
+  // link to the top of the page until the source is recrawled.
+  sections?: PageSection[];
 }
 
 export interface Index {
@@ -79,12 +83,18 @@ export function buildIndex(pages: CrawledPage[]): Index {
       if (arr) arr.push([docId, pos]);
       else postingsMap.set(term, [[docId, pos]]);
     }
+    // Boilerplate stripping only cuts the tail, so section offsets
+    // stay valid; drop sections that fell into the cut part.
+    const sections = (page.sections ?? [])
+      .filter((sec) => sec.offset <= text.length)
+      .sort((a, b) => a.offset - b.offset);
     docs.push({
       url: page.url,
       source: page.source,
       title: page.title,
       text,
       len: stream.length,
+      ...(sections.length ? { sections } : {}),
     });
     sources[page.source] = (sources[page.source] ?? 0) + 1;
     totalLen += stream.length;
@@ -106,6 +116,9 @@ export interface Result {
   title: string;
   score: number;
   snippet: string;
+  // The headed section the matched text sits in, when known. The url
+  // already carries its fragment, so following the link lands there.
+  section?: { id: string; heading: string };
 }
 
 export interface SearchOutcome {
@@ -128,7 +141,7 @@ function foldForSearch(text: string): string {
   return out;
 }
 
-function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
+function makeSnippet(doc: IndexedDoc, queryTerms: string[], query: string): { snippet: string; anchor: number } {
   // Terms are tried longest first in one combined pattern, so overlapping
   // terms (java inside javascript) match once as the longest word and the
   // highlight markers can never nest.
@@ -139,6 +152,29 @@ function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
   // the snippet window slightly; highlighting below re-folds the short
   // snippet exactly, character by character.
   const folded = doc.text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  // Exact-phrase anchor: a pasted error code or message should land on
+  // its own entry, not on the contents list that repeats it among
+  // hundreds of similar names. Occurrences are scored by the ordinary
+  // prose around them; the list entry is surrounded by more codes,
+  // the real entry by its explanation.
+  const phrase = foldForSearch(query).trim().replace(/[^a-z0-9]+/g, " ").trim();
+  if (phrase.length >= 4) {
+    const phrasePattern = new RegExp(
+      "(?<![a-z0-9])" +
+        phrase.split(" ").map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^a-z0-9]+") +
+        "(?![a-z0-9])",
+      "g",
+    );
+    let bestAt = -1;
+    let bestProse = -1;
+    for (const m of folded.matchAll(phrasePattern)) {
+      if (m.index === undefined) continue;
+      const around = doc.text.slice(m.index, m.index + 240);
+      const prose = (around.match(/\b[a-z]{3,}\b/g) ?? []).length;
+      if (prose > bestProse) { bestProse = prose; bestAt = m.index; }
+    }
+    if (bestAt >= 0) return snippetAround(doc, pattern, bestAt);
+  }
   // Anchor on the densest cluster of matches, not simply the earliest:
   // navigation lists at the top of a page mention many terms once, and a
   // snippet cut there shows the menu instead of the content.
@@ -153,10 +189,23 @@ function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
       (other) => other.index !== undefined && other.index >= windowStart && other.index < windowEnd,
     );
     const distinct = new Set(inWindow.map((other) => other[0].toLowerCase())).size;
-    const score = distinct * 10 + Math.min(9, inWindow.length);
+    // Prose bonus: a contents list repeats every heading and error code
+    // in a dense run of names, which beats real content on match count
+    // alone. Content windows carry ordinary lowercase words; a list of
+    // codes and titles carries far fewer.
+    const prose = (doc.text.slice(windowStart, windowEnd).match(/\b[a-z]{3,}\b/g) ?? []).length;
+    const score = distinct * 10 + Math.min(9, inWindow.length) + Math.min(8, prose / 3);
     if (score > bestScore) { bestScore = score; at = m.index; }
   }
   if (at < 0) at = 0;
+  return snippetAround(doc, pattern, at);
+}
+
+function snippetAround(
+  doc: IndexedDoc,
+  pattern: RegExp,
+  at: number,
+): { snippet: string; anchor: number } {
   let start = Math.max(0, at - 70);
   let end = Math.min(doc.text.length, at + 140);
   // Do not cut words in half at the window edges when a space is near.
@@ -185,7 +234,10 @@ function makeSnippet(doc: IndexedDoc, queryTerms: string[]): string {
     cursor = m.index + m[0].length;
   }
   highlighted += snippet.slice(cursor);
-  return (start > 0 ? "\u2026" : "") + highlighted + (end < doc.text.length ? "\u2026" : "");
+  return {
+    snippet: (start > 0 ? "\u2026" : "") + highlighted + (end < doc.text.length ? "\u2026" : ""),
+    anchor: at,
+  };
 }
 
 export function search(
@@ -228,13 +280,25 @@ export function search(
   const results = ranked.slice(offset, offset + limit).flatMap(([docId, score]) => {
     const doc = index.docs[docId];
     if (!doc) return [];
+    const { snippet, anchor } = makeSnippet(doc, terms, query);
+    // Section jump: the last headed section starting at or before the
+    // matched text is the one the match sits in. Link straight to it.
+    let section: PageSection | undefined;
+    for (const sec of doc.sections ?? []) {
+      if (sec.offset <= anchor) section = sec;
+      else break;
+    }
+    const url = section
+      ? `${doc.url.split("#")[0]}#${encodeURIComponent(section.id)}`
+      : doc.url;
     return [
       {
-        url: doc.url,
+        url,
         source: doc.source,
         title: doc.title,
         score: Number(score.toFixed(3)),
-        snippet: makeSnippet(doc, terms),
+        snippet,
+        ...(section ? { section: { id: section.id, heading: section.heading } } : {}),
       },
     ];
   });

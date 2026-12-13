@@ -310,7 +310,7 @@ function resultsPage(q: string, source: string, page = 1, notice = ""): string {
       (r, i) => `
 <article class="result" style="animation-delay:${Math.min(i * 25, 200)}ms">
   <div class="urlrow"><span class="srcbadge">${esc(r.source)}</span><span class="url">${esc(prettyUrl(r.url))}</span></div>
-  <h3><a href="${esc(safeHref(r.url))}">${esc(r.title)}</a></h3>
+  <h3><a href="${esc(safeHref(r.url))}">${esc(r.section ? `${r.title} - ${r.section.heading}` : r.title)}</a></h3>
   <p>${snippetHtml(r.snippet)}</p>
 </article>`,
     )

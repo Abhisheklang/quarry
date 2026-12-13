@@ -153,3 +153,79 @@ test("fractional limit and offset are floored in the engine", () => {
   const out = search(index, "promise", { limit: 2.5, offset: 0.5 });
   assert.equal(out.results.length, 2);
 });
+
+test("search links to the section containing the match", () => {
+  const intro = "General introduction to the module and its main ideas. ";
+  const first = "Setup steps for installing the package on a machine. ";
+  const second = "The error ERR_SOCKET_CLOSED means the socket closed early. ";
+  const text = intro + "Setup " + first + "Socket errors " + second;
+  const idx = buildIndex([
+    {
+      url: "https://docs.example/errors",
+      source: "Node.js",
+      title: "Errors",
+      headings: "Setup Socket errors",
+      text,
+      sections: [
+        { id: "setup", heading: "Setup", offset: text.indexOf("Setup") },
+        { id: "socket-errors", heading: "Socket errors", offset: text.indexOf("Socket errors") },
+      ],
+    },
+  ]);
+  const hit = search(idx, "ERR_SOCKET_CLOSED socket closed").results[0];
+  assert.ok(hit);
+  assert.equal(hit.url, "https://docs.example/errors#socket-errors");
+  assert.deepEqual(hit.section, { id: "socket-errors", heading: "Socket errors" });
+  assert.ok(hit.snippet.includes("**"), "snippet keeps the matched line highlighted");
+});
+
+test("search links to the page top when the match precedes every section", () => {
+  const text = "Quokka handling is described in the introduction. Setup follows later on.";
+  const idx = buildIndex([
+    {
+      url: "https://docs.example/guide",
+      source: "MDN",
+      title: "Guide",
+      headings: "Setup",
+      text,
+      sections: [{ id: "setup", heading: "Setup", offset: text.indexOf("Setup") }],
+    },
+    page("https://docs.example/old", "MDN", "Old", "Quokka notes from an older crawl."),
+  ]);
+  const results = search(idx, "quokka").results;
+  assert.equal(results.length, 2);
+  for (const r of results) {
+    assert.ok(!r.url.includes("#"), `no fragment for ${r.url}`);
+    assert.equal(r.section, undefined);
+  }
+});
+
+test("exact error text anchors on its entry, not the contents list", () => {
+  const toc = (
+    "ERR_SOCKET_BAD_PORT ERR_SOCKET_BAD_TYPE ERR_SOCKET_BUFFER_SIZE " +
+    "ERR_SOCKET_CLOSED ERR_SOCKET_CLOSED_BEFORE_CONNECTION ERR_SOCKET_CONNECTION_TIMEOUT " +
+    "ERR_STREAM_ALREADY_FINISHED ERR_STREAM_CANNOT_PIPE ERR_STREAM_DESTROYED ERR_STREAM_NULL_VALUES " +
+    "ERR_STREAM_PREMATURE_CLOSE ERR_STREAM_PUSH_AFTER_EOF ERR_STREAM_UNSHIFT_AFTER_END_EVENT " +
+    "ERR_STRING_TOO_LONG ERR_TLS_CERT_ALTNAME_INVALID ERR_TLS_DH_PARAM_SIZE ERR_TLS_HANDSHAKE_TIMEOUT "
+  );
+  const entry =
+    "ERR_SOCKET_CLOSED An attempt was made to operate on an already. " +
+    "The operation fails because the socket is no longer connected to anything.";
+  const text = toc + entry;
+  const idx = buildIndex([
+    {
+      url: "https://docs.example/errors",
+      source: "Node.js",
+      title: "Errors",
+      headings: "ERR_SOCKET_CLOSED",
+      text,
+      sections: [
+        { id: "err_socket_closed", heading: "ERR_SOCKET_CLOSED", offset: text.indexOf(entry) },
+      ],
+    },
+  ]);
+  const hit = search(idx, "ERR_SOCKET_CLOSED").results[0];
+  assert.ok(hit);
+  assert.equal(hit.url, "https://docs.example/errors#err_socket_closed");
+  assert.ok(hit.snippet.includes("already"), hit.snippet);
+});

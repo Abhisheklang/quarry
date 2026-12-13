@@ -41,6 +41,20 @@ export function readPagesJsonl(path: string): CrawledPage[] {
       );
       continue;
     }
+    // Sections are optional (older pages files have none). Keep only
+    // well-formed entries; a malformed section must not lose the page.
+    if (Array.isArray((parsed as { sections?: unknown }).sections)) {
+      parsed.sections = parsed.sections?.filter(
+        (sec) =>
+          typeof sec?.id === "string" &&
+          typeof sec?.heading === "string" &&
+          typeof sec?.offset === "number" &&
+          Number.isFinite(sec.offset) &&
+          sec.offset >= 0,
+      );
+    } else {
+      delete parsed.sections;
+    }
     pages.push(parsed);
   }
   return pages;
