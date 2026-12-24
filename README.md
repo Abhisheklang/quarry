@@ -25,7 +25,7 @@
 | --- | --- |
 | ![Index dashboard: pages per source, vocabulary size, most widespread terms](docs/screenshots/dashboard.png) | ![Quarry home on a phone-width screen](docs/screenshots/home-mobile.png) |
 
-**Demo:** ![Quarry demo: crawling, indexing and searching developer documentation](docs/demo.gif) · [Watch the MP4](docs/demo.mp4)
+**Demo:** ![Quarry demo: crawling, indexing and searching developer documentation](docs/demo.gif)
 
 ## What is Quarry?
 
