@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import {
   readBodyCapped,
   crawlSource,
+  linkBase,
+  normalizeUrl,
+  parseRetryAfterMs,
+  validateSource,
   withinAllowedPrefix,
   type CrawledPage,
   type Source,
@@ -422,5 +426,469 @@ test("crawlSource follows a redirect to the slash form of a directory seed", asy
     assert.equal(pages[0]?.url, "https://example.com/docs");
   } finally {
     restore();
+  }
+});
+
+// Lane A regression tests (A2, A3, A15): prefix escape, seed and
+// option validation, normalisation duplicates.
+test("encoded separators cannot escape the allowed prefix (A2)", () => {
+  const prefix = "https://example.com/docs/";
+  for (const url of [
+    "https://example.com/docs/..%2fprivate",
+    "https://example.com/docs/%2e%2e%2fprivate",
+    "https://example.com/docs/..;/admin",
+    "https://example.com/docs/%252e%252e%252fprivate",
+    "https://example.com/docs/a%5cb",
+    "https://example.com/docs/a;b",
+  ]) {
+    assert.equal(normalizeUrl(url), null, url);
+    assert.equal(withinAllowedPrefix(url, prefix), false, url);
+  }
+  assert.equal(withinAllowedPrefix("https://example.com/docs/page", prefix), true);
+});
+
+test("crawlSource rejects a seed outside the prefix and bad options (A3)", async () => {
+  await assert.rejects(
+    crawlSource({ ...DOC_SOURCE, seed: "https://example.com/other/" }, {}, { delayMs: 0 }),
+    /outside the allowed prefix/,
+  );
+  await assert.rejects(
+    crawlSource({ ...DOC_SOURCE, seed: "https://user:pass@example.com/docs/" }, {}, { delayMs: 0 }),
+    /bad seed URL/,
+  );
+  await assert.rejects(crawlSource(DOC_SOURCE, {}, { concurrency: 0 }), /concurrency/);
+  await assert.rejects(crawlSource(DOC_SOURCE, {}, { concurrency: Infinity }), /concurrency/);
+  await assert.rejects(
+    crawlSource({ ...DOC_SOURCE, maxPages: Number.NaN }, {}, { delayMs: 0 }),
+    /maxPages/,
+  );
+  await assert.rejects(crawlSource(DOC_SOURCE, {}, { delayMs: Number.NaN }), /delayMs/);
+  await assert.rejects(crawlSource(DOC_SOURCE, {}, { delayMs: -1 }), /delayMs/);
+  assert.throws(
+    () => validateSource({ ...DOC_SOURCE, allowedPrefix: "https://example.com/docs/?x=1" }),
+    /allowedPrefix/,
+  );
+  assert.equal(normalizeUrl("https://user@example.com/docs/page"), null);
+});
+
+test("normalizeUrl dedupes slash, query order, escapes and tracking case (A15)", () => {
+  assert.equal(normalizeUrl("https://example.com/docs/?a=1"), "https://example.com/docs?a=1");
+  assert.equal(
+    normalizeUrl("https://example.com/docs/page?b=2&a=1"),
+    normalizeUrl("https://example.com/docs/page?a=1&b=2"),
+  );
+  assert.equal(normalizeUrl("https://example.com/%7Euser/%41"), "https://example.com/~user/A");
+  assert.equal(
+    normalizeUrl("https://example.com/docs/page?UTM_SOURCE=x&a=1"),
+    "https://example.com/docs/page?a=1",
+  );
+  // ref and source can select content, so they are kept.
+  assert.equal(
+    normalizeUrl("https://example.com/docs/page?source=api"),
+    "https://example.com/docs/page?source=api",
+  );
+  // Link resolution follows the served URL, extensionless or dotted.
+  assert.equal(linkBase("https://example.com/learn/route"), "https://example.com/learn/route");
+  assert.equal(linkBase("https://example.com/v1.2/guide"), "https://example.com/v1.2/guide");
+  assert.equal(linkBase("https://example.com/docs/"), "https://example.com/docs/");
+});
+
+// Lane A regression tests (A4, A5, A6): every request is spaced and
+// counted, crawl-delay and Retry-After are honoured.
+test("redirect hops are spaced and counted against maxPages (A4, A5)", async () => {
+  const starts: number[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    starts.push(Date.now());
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    if (url === "https://example.com/docs/final") {
+      return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+    }
+    return new Response(null, { status: 301, headers: { location: "/docs/final" } });
+  }) as typeof fetch;
+  try {
+    const fetched = await crawlSource(DOC_SOURCE, {}, { delayMs: 60 });
+    assert.equal(fetched, 1);
+    assert.equal(starts.length, 3); // robots, seed, redirect hop
+    for (let i = 1; i < starts.length; i++) {
+      assert.ok((starts[i] ?? 0) - (starts[i - 1] ?? 0) >= 50, `starts too close: ${starts}`);
+    }
+    // With a budget of one request, the redirect target is never fetched.
+    starts.length = 0;
+    const capped = await crawlSource({ ...DOC_SOURCE, maxPages: 1 }, {}, { delayMs: 0 });
+    assert.equal(capped, 0);
+    assert.equal(starts.length, 2); // robots plus the seed request only
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a retry spends request budget and does not run past it (A5)", async () => {
+  let pageFetches = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    pageFetches++;
+    throw new Error("connection refused");
+  }) as typeof fetch;
+  try {
+    const fetched = await crawlSource({ ...DOC_SOURCE, maxPages: 1 }, {}, { delayMs: 0 });
+    assert.equal(fetched, 0);
+    assert.equal(pageFetches, 1);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("crawl-delay from robots.txt spaces the seed fetch (A6)", async () => {
+  const starts: number[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    starts.push(Date.now());
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nCrawl-delay: 0.08\n", { status: 200 });
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    assert.equal(await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }), 1);
+    assert.equal(starts.length, 2);
+    assert.ok((starts[1] ?? 0) - (starts[0] ?? 0) >= 70, `seed too soon after robots: ${starts}`);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("429 with Retry-After pauses and requeues instead of skipping (A6)", async () => {
+  let pageFetches = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    pageFetches++;
+    if (pageFetches === 1) {
+      return new Response("slow down", { status: 429, headers: { "retry-after": "0" } });
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    assert.equal(await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }), 1);
+    assert.equal(pageFetches, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(parseRetryAfterMs("2"), 2000);
+  assert.equal(parseRetryAfterMs("9999"), 60000);
+  assert.equal(parseRetryAfterMs(null), 1000);
+  const now = Date.parse("Wed, 01 Jan 2025 00:00:00 GMT");
+  assert.equal(parseRetryAfterMs("Wed, 01 Jan 2025 00:00:05 GMT", now), 5000);
+});
+
+// Lane A regression tests (A9, A10, A11, A17, A19): stub traversal,
+// disallowed queue fill, hook failure, resume cap, zero-page reasons.
+test("a stub hub still leads the crawl to its links (A9)", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>tiny</p><a href="/docs/leaf">leaf</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    assert.equal(fetched, 1);
+    assert.deepEqual(pages.map((p) => p.url), ["https://example.com/docs/leaf"]);
+  } finally {
+    restore();
+  }
+});
+
+test("robots-disallowed links do not fill the queue ahead of valid ones (A10)", async () => {
+  const original = globalThis.fetch;
+  const disallowed = Array.from({ length: 20 }, (_, i) => `<a href="/docs/secret/${i}">s</a>`).join("");
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nDisallow: /docs/secret/\n", { status: 200 });
+    }
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p>${disallowed}<a href="/docs/valid">v</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(
+      { ...DOC_SOURCE, maxPages: 3 },
+      { onPage: (p) => pages.push(p) },
+      { delayMs: 0 },
+    );
+    assert.equal(fetched, 2);
+    assert.ok(pages.some((p) => p.url === "https://example.com/docs/valid"));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("an onPage failure stops the source cleanly and surfaces once (A11)", async () => {
+  const stubbed = stubFetchCounting((url) => {
+    if (url === "https://example.com/docs") {
+      const links = [1, 2, 3, 4].map((i) => `<a href="/docs/leaf${i}">l</a>`).join("");
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p>${links}</main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  });
+  try {
+    await assert.rejects(
+      crawlSource(
+        DOC_SOURCE,
+        {
+          onPage: () => {
+            throw new Error("ENOSPC: no space left on device");
+          },
+        },
+        { delayMs: 0, concurrency: 2 },
+      ),
+      /storing .* failed: ENOSPC/,
+    );
+    // The crawl stopped at the failed store instead of fetching on.
+    assert.ok(stubbed.count() <= 2, `fetched ${stubbed.count()} pages after the hook failed`);
+  } finally {
+    stubbed.restore();
+  }
+});
+
+test("an onProgress failure does not kill the crawl (A11)", async () => {
+  const restore = stubFetch(
+    () => new Response(DOC_HTML, { headers: { "content-type": "text/html" } }),
+  );
+  try {
+    const fetched = await crawlSource(
+      DOC_SOURCE,
+      {
+        onProgress: () => {
+          throw new Error("logger broke");
+        },
+      },
+      { delayMs: 0 },
+    );
+    assert.equal(fetched, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("stored pages redirecting to new pages cannot exceed the cap (A17)", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p><a href="/docs/a">a</a><a href="/docs/b">b</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    if (url === "https://example.com/docs/a") {
+      return new Response(null, { status: 301, headers: { location: "/docs/new-a" } });
+    }
+    if (url === "https://example.com/docs/b") {
+      return new Response(null, { status: 301, headers: { location: "/docs/new-b" } });
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(
+      { ...DOC_SOURCE, maxPages: 1 },
+      {
+        alreadyHave: new Set([
+          "https://example.com/docs",
+          "https://example.com/docs/a",
+          "https://example.com/docs/b",
+          "https://other.example.net/unrelated",
+        ]),
+        onPage: (p) => pages.push(p),
+      },
+      { delayMs: 0, concurrency: 2 },
+    );
+    assert.equal(fetched, 1);
+    assert.equal(pages.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a robots-disallowed seed logs why the source fetched nothing (A19)", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url.endsWith("/robots.txt")) {
+      return new Response("User-agent: *\nDisallow: /docs/\n", { status: 200 });
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (...args: unknown[]) => {
+    logs.push(args.map(String).join(" "));
+  };
+  try {
+    assert.equal(await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }), 0);
+    assert.ok(
+      logs.some((line) => line.includes("disallowed by robots.txt")),
+      `expected a reason log, got: ${logs.join(" | ")}`,
+    );
+  } finally {
+    globalThis.fetch = original;
+    console.log = originalLog;
+  }
+});
+
+// Lane A regression tests (A15, A16): meta robots, base href, content
+// type and charset handling, redirect status set, skip extensions.
+test("meta robots noindex and nofollow are honoured (A15)", async () => {
+  const restore = stubFetch((url) => {
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title><meta name="robots" content="noindex"></head><body><main><p>${LONG}</p><a href="/docs/leaf">leaf</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  });
+  try {
+    const pages: CrawledPage[] = [];
+    const fetched = await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 });
+    assert.equal(fetched, 1);
+    assert.deepEqual(pages.map((p) => p.url), ["https://example.com/docs/leaf"]);
+  } finally {
+    restore();
+  }
+});
+
+test("a base href changes where relative links resolve (A15)", async () => {
+  const requested: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title><base href="/docs/sub/"></head><body><main><p>${LONG}</p><a href="leaf">leaf</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    await crawlSource(DOC_SOURCE, {}, { delayMs: 0 });
+    assert.ok(requested.includes("https://example.com/docs/sub/leaf"), requested.join(", "));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("content type is matched exactly, xhtml and sniffed html pass (A16)", async () => {
+  const cases: { type: string | null; body: string; fetched: number }[] = [
+    { type: "application/xhtml+xml; charset=utf-8", body: DOC_HTML, fetched: 1 },
+    { type: "text/html-malicious", body: DOC_HTML, fetched: 0 },
+    { type: null, body: DOC_HTML, fetched: 1 },
+    { type: null, body: "plain text, not html at all, ".repeat(20), fetched: 0 },
+  ];
+  for (const c of cases) {
+    const restore = stubFetch(() =>
+      c.type
+        ? new Response(c.body, { headers: { "content-type": c.type } })
+        : // A byte body carries no default content-type header.
+          new Response(new TextEncoder().encode(c.body)),
+    );
+    try {
+      assert.equal(
+        await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }),
+        c.fetched,
+        `content-type ${c.type}`,
+      );
+    } finally {
+      restore();
+    }
+  }
+});
+
+test("a declared non-UTF-8 charset decodes the page text (A16)", async () => {
+  const text = "Café documentation text that is comfortably over the stub threshold. ".repeat(6);
+  const html = `<html><head><title>Café</title></head><body><main><p>${text}</p></main></body></html>`;
+  const bytes = new Uint8Array([...html].map((ch) => ch.charCodeAt(0) & 0xff));
+  const restore = stubFetch(
+    () =>
+      new Response(bytes, {
+        headers: { "content-type": "text/html; charset=iso-8859-1" },
+      }),
+  );
+  try {
+    const pages: CrawledPage[] = [];
+    assert.equal(
+      await crawlSource(DOC_SOURCE, { onPage: (p) => pages.push(p) }, { delayMs: 0 }),
+      1,
+    );
+    assert.ok(pages[0]?.text.includes("Café"), pages[0]?.text.slice(0, 80));
+  } finally {
+    restore();
+  }
+});
+
+test("only real redirect statuses are followed (A16)", async () => {
+  const requested: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    return new Response(null, { status: 304, headers: { location: "/docs/other" } });
+  }) as typeof fetch;
+  try {
+    assert.equal(await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }), 0);
+    assert.ok(!requested.includes("https://example.com/docs/other"), requested.join(", "));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("binary extensions are skipped, html at a .json URL is crawled (A16)", async () => {
+  const requested: string[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.endsWith("/robots.txt")) return new Response("", { status: 404 });
+    if (url === "https://example.com/docs") {
+      return new Response(
+        `<html><head><title>Hub</title></head><body><main><p>${LONG}</p>` +
+          `<a href="/docs/notes.txt">t</a><a href="/docs/song.mp3">m</a>` +
+          `<a href="/docs/data.json">j</a></main></body></html>`,
+        { headers: { "content-type": "text/html" } },
+      );
+    }
+    return new Response(DOC_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  try {
+    assert.equal(await crawlSource(DOC_SOURCE, {}, { delayMs: 0 }), 2);
+    assert.ok(
+      !requested.some((u) => u.endsWith("/notes.txt") || u.endsWith("/song.mp3")),
+      requested.join(", "),
+    );
+    assert.ok(requested.includes("https://example.com/docs/data.json"));
+  } finally {
+    globalThis.fetch = original;
   }
 });

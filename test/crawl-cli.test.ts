@@ -1,11 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { parseArgs, SOURCES } from "../src/crawl.ts";
 
 function runCli(args: string[]) {
   return spawnSync(process.execPath, ["src/crawl.ts", ...args], {
-    cwd: new URL("..", import.meta.url).pathname,
+    // fileURLToPath, not URL pathname: a repo path needing
+    // percent-decoding (spaces and the like) must still resolve.
+    cwd: fileURLToPath(new URL("..", import.meta.url)),
     encoding: "utf-8",
     timeout: 30000,
   });
@@ -55,4 +58,32 @@ test("parseArgs selection rules (R9, V7)", () => {
   assert.throws(() => parseArgs(["NoSuchSource"]), /unknown source name\(s\): NoSuchSource/);
   assert.throws(() => parseArgs(["--live", "MDN"]), /do not combine/);
   assert.throws(() => parseArgs(["--bogus"]), /unknown flag: --bogus/);
+});
+
+// Lane A regression tests (A18).
+test("parseArgs validates names and flags before honouring help (A18)", () => {
+  assert.throws(() => parseArgs(["--help", "NoSuchSource"]), /unknown source name/);
+  assert.throws(() => parseArgs(["--help", "--bogus"]), /unknown flag: --bogus/);
+  assert.throws(() => parseArgs(["--help", "--live", "MDN"]), /do not combine/);
+  assert.equal(parseArgs(["--help", "MDN"]).help, true);
+  const helpBad = runCli(["--help", "NoSuchSource"]);
+  assert.equal(helpBad.status, 1);
+});
+
+test("parseArgs supports -- and dedupes names (A18)", () => {
+  assert.deepEqual(parseArgs(["--", "MDN"]).sources.map((s) => s.name), ["MDN"]);
+  assert.throws(() => parseArgs(["--", "--live"]), /unknown source name/);
+  assert.deepEqual(
+    parseArgs(["MDN", "MDN", "React"]).sources.map((s) => s.name),
+    ["MDN", "React"],
+  );
+});
+
+test("parseArgs hints at the right case for a known source (A18)", () => {
+  assert.throws(() => parseArgs(["mdn"]), /Did you mean MDN\?/);
+});
+
+test("SOURCES and its entries are frozen (A18)", () => {
+  assert.ok(Object.isFrozen(SOURCES));
+  for (const source of SOURCES) assert.ok(Object.isFrozen(source), source.name);
 });

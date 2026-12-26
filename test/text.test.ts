@@ -157,3 +157,194 @@ test("extractPage captures section ids and offsets in text order", () => {
   assert.ok(page.text.slice(socket.offset).startsWith("Socket closed"));
   assert.ok((page.sections[0]?.offset ?? 0) < socket.offset);
 });
+
+test("stem keeps each inflection family together without over-merging (M4)", () => {
+  const families: string[][] = [
+    ["study", "studies"],
+    ["family", "families"],
+    ["apply", "applies"],
+    ["use", "used", "using", "uses"],
+    ["hope", "hoped", "hoping"],
+    ["go", "goes", "going"],
+    ["analysis", "analyses"],
+    ["happy", "happily"],
+    ["promise", "promises", "promising"],
+    ["run", "running"],
+    ["stop", "stopped"],
+  ];
+  for (const family of families) {
+    const stems = new Set(family.map(stem));
+    assert.equal(stems.size, 1, `${family.join("/")} -> ${[...stems].join(",")}`);
+  }
+  assert.equal(stem("string"), "string");
+  assert.equal(stem("ceiling"), "ceiling");
+  assert.equal(stem("news"), "news");
+  assert.equal(stem("class"), "class");
+  assert.equal(stem("reply"), stem("replies"));
+});
+
+test("tokenize splits identifiers and keeps exact forms (M4)", () => {
+  assert.ok(tokenize("useEffect").includes("useeffect"));
+  assert.ok(tokenize("useEffect").includes("use"));
+  assert.ok(tokenize("useEffect").includes("effect"));
+  assert.ok(tokenize("XMLHttpRequest").includes("xml"));
+  assert.ok(tokenize("XMLHttpRequest").includes("http"));
+  assert.ok(tokenize("ERR_SOCKET_CLOSED").includes("err_socket_closed"));
+  assert.ok(tokenize("ERR_SOCKET_CLOSED").includes("socket"));
+  assert.ok(tokenize("node.js").includes("node.js"));
+  assert.ok(tokenize("node.js").includes("js"));
+  assert.ok(tokenize("3.14").includes("3.14"));
+  assert.ok(tokenize("v1.2.12").includes("v1.2.12"));
+  assert.ok(tokenize("F#").includes("fsharp"));
+  assert.ok(tokenize(".NET").includes("dotnet"));
+  assert.ok(!tokenize(".NET").includes("net"), ".NET is not the word net");
+  assert.ok(!tokenize("abc++").includes("cpp"), "abc++ is not C++");
+  assert.ok(!tokenize("abc#").includes("csharp"), "abc# is not C#");
+  assert.ok(tokenize("can't").includes("not"));
+  assert.ok(tokenize("promise not rejected").includes("not"));
+  assert.ok(!tokenize("the x factor").includes("x"), "stray single letters are noise");
+});
+
+test("tokenize keeps non-Latin scripts and folds Latin variants (M4)", () => {
+  assert.ok(tokenize("привет мир").includes("привет"));
+  assert.ok(tokenize("αλφα βήτα").includes("αλφα"));
+  assert.ok(tokenize("مرحبا بالعالم").length >= 2);
+  assert.ok(tokenize("שלום עולם").length >= 2);
+  assert.ok(tokenize("नमस्ते दुनिया").length >= 2);
+  assert.ok(tokenize("한국어 문서").includes("한국어"));
+  assert.ok(tokenize("中文搜索").includes("中文"));
+  assert.ok(tokenize("中文搜索").includes("搜索"));
+  assert.deepEqual(tokenize("æther"), tokenize("aether"));
+  assert.deepEqual(tokenize("œuvre"), tokenize("oeuvre"));
+  assert.deepEqual(tokenize("straße"), tokenize("strasse"));
+  assert.deepEqual(tokenize("smør"), tokenize("smor"));
+  assert.ok(tokenize("Ｃ＋＋").includes("cpp"), "fullwidth C++ folds");
+  assert.ok(tokenize("ﬀ").includes("ff"), "ligatures fold");
+});
+
+test("decodeEntities follows browsers for C1, NUL and legacy forms (L7)", () => {
+  assert.equal(decodeEntities("&#0;"), "�");
+  assert.equal(decodeEntities("&#128;"), "€");
+  assert.equal(decodeEntities("&#159;"), "Ÿ");
+  assert.equal(decodeEntities("&Tab;x&sol;y &Omega;"), "\tx/y Ω");
+  assert.equal(decodeEntities("&amp &copy2026"), "& ©2026");
+  assert.equal(decodeEntities("&notit;"), "¬it;");
+  assert.equal(
+    decodeEntities("?a=1&copy=2", true),
+    "?a=1&copy=2",
+    "a legacy name before = in an attribute value is not an entity",
+  );
+  assert.equal(decodeEntities("?a=1&amp;b=2", true), "?a=1&b=2");
+});
+
+test("extractPage does not lose content to comments or lookalike tags (M6)", () => {
+  const page = extractPage(
+    `<html><body><main><!-- <script> --><p>real content here</p>` +
+      `<scripts>kept scripts text</scripts><styleguide>kept style text</styleguide>` +
+      `<p>tail content</p></main></body></html>`,
+    "https://example.com/",
+  );
+  assert.ok(page.text.includes("real content"), page.text);
+  assert.ok(page.text.includes("kept scripts text"), page.text);
+  assert.ok(page.text.includes("kept style text"), page.text);
+  assert.ok(page.text.includes("tail content"), page.text);
+});
+
+test("extractPage drops nested and unclosed boilerplate blocks (M6)", () => {
+  for (const html of [
+    `<main><p>keep this</p><nav>secret nav text`,
+    `<main><nav>outer<nav>inner</nav>still secret</nav><p>keep this</p></main>`,
+    `<main><p>keep this</p><header>secret header`,
+    `<main><p>keep this</p><footer>secret footer`,
+    `<main><p>keep this</p><aside>secret aside`,
+    `<main><p>keep this</p><svg><path>secret svg`,
+  ]) {
+    const page = extractPage(html, "https://example.com/");
+    assert.ok(page.text.includes("keep this"), page.text);
+    assert.ok(!page.text.includes("secret"), page.text);
+  }
+  const selfClosing = extractPage(
+    `<main><svg/><p>after svg content</p></main>`,
+    "https://example.com/",
+  );
+  assert.ok(selfClosing.text.includes("after svg content"), selfClosing.text);
+});
+
+test("extractPage uses every landmark and never duplicates the title (M6)", () => {
+  const nested = extractPage(
+    `<main><p>outer text</p><main><p>inner text</p></main><p>after inner</p></main>` +
+      `<main><p>second main</p></main>`,
+    "https://example.com/",
+  );
+  for (const part of ["outer text", "inner text", "after inner", "second main"]) {
+    assert.ok(nested.text.includes(part), nested.text);
+  }
+  const articles = extractPage(
+    `<article><p>first article</p></article><article><p>second article</p></article>`,
+    "https://example.com/",
+  );
+  assert.ok(articles.text.includes("first article"), articles.text);
+  assert.ok(articles.text.includes("second article"), articles.text);
+  const bare = extractPage(
+    `<html><head><title>My Title</title></head><body><p>body words here</p></body></html>`,
+    "https://example.com/",
+  );
+  assert.equal(bare.title, "My Title");
+  assert.ok(!bare.text.includes("My Title"), bare.text);
+});
+
+test("extractPage reads attributes exactly and links only from the body (M6)", () => {
+  const page = extractPage(
+    `<html><head><title>T</title><a href="/head-link">h</a></head><body><main>` +
+      `<p title="href=/wrong">a < b > c</p>` +
+      `<a data-href="/also-wrong" href = "/right?a=1&amp;b=2">r</a>` +
+      `<a href="javascript:alert(1)">j</a><a href="mailto:x@example.com">m</a>` +
+      `<a href="data:text/html,hi">d</a><script>var s = "<a href='/script-link'>";</script>` +
+      `</main></body></html>`,
+    "https://example.com/docs/",
+  );
+  assert.ok(page.text.includes("a < b > c"), page.text);
+  assert.deepEqual(page.links, ["https://example.com/right?a=1&b=2"]);
+});
+
+test("extractPage section ids come from headings, parents and permalinks (M6)", () => {
+  const page = extractPage(
+    `<main><h1 id="top">Top heading</h1><p>intro</p>` +
+      `<section id="parent-sec"><h2>Parent heading</h2><p>parent body</p></section>` +
+      `<h2><a href="#permalink-sec"></a>Permalink heading</h2><p>permalink body</p>` +
+      `<h6 data-id="wrong" id="real-h6">Sixth heading</h6><p>sixth body</p>` +
+      `<h2 id=unquoted/>Unquoted heading</h2><p>unquoted body</p>` +
+      `<h2 id="a&amp;b">Entity heading</h2><p>entity body</p></main>`,
+    "https://example.com/",
+  );
+  assert.deepEqual(
+    page.sections.map((s) => s.id),
+    ["top", "parent-sec", "permalink-sec", "real-h6", "unquoted", "a&b"],
+  );
+  for (const sec of page.sections) {
+    assert.ok(
+      page.text.slice(sec.offset).startsWith(sec.heading),
+      `${sec.id} offset lands on its heading: ${page.text.slice(sec.offset, sec.offset + 30)}`,
+    );
+  }
+  assert.deepEqual(page.headings.split("\n"), [
+    "Top heading",
+    "Parent heading",
+    "Permalink heading",
+    "Sixth heading",
+    "Unquoted heading",
+    "Entity heading",
+  ]);
+});
+
+test("extractPage markers cannot collide with page text (M6)", () => {
+  const page = extractPage(
+    `<main><h2 id="a">Alpha</h2><p>fake \u00010\u0002 marker text</p>` +
+      `<h2 id="b">Beta</h2><p>beta body</p></main>`,
+    "https://example.com/",
+  );
+  assert.deepEqual(page.sections.map((s) => s.id), ["a", "b"]);
+  assert.ok(page.text.slice(page.sections[0]?.offset).startsWith("Alpha"), page.text);
+  assert.ok(page.text.slice(page.sections[1]?.offset).startsWith("Beta"), page.text);
+  assert.ok(!page.text.includes("\u0001"), "no marker survives into the text");
+});
