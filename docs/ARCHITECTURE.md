@@ -48,9 +48,13 @@ seeds ──► crawler ──► data/pages.jsonl ──► indexer ──► d
   sized by the stored page count, and `robots.txt` fetches sit outside
   both.
 - **Extraction** (`src/text.ts`): the `<main>` element is preferred when a
-  page has one (documentation sites do), falling back to `<article>`, then
-  the whole document; scripts, styles, SVGs, nav, header, footer and aside
-  blocks and comments are stripped. Pages under 200 characters of extracted
+  page has one (documentation sites do), falling back to a `role="main"`
+  landmark, then `<article>`, then the whole document; scripts, styles,
+  SVGs, nav, header, footer and aside blocks, the equivalent ARIA landmark
+  roles (`navigation`, `banner`, `contentinfo`, `complementary`) and
+  comments are stripped from the indexed text. Links are collected from
+  the whole body, navigation included, because they are how the crawler
+  discovers the rest of a documentation tree. Pages under 200 characters of extracted
   text are treated as stubs: they are not stored, but their links are still
   traversed so a low-text hub cannot truncate the crawl.
 - **Storage**: pages are appended to `data/pages.jsonl` as they are fetched,

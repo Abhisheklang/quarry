@@ -348,3 +348,57 @@ test("extractPage markers cannot collide with page text (M6)", () => {
   assert.ok(page.text.slice(page.sections[1]?.offset).startsWith("Beta"), page.text);
   assert.ok(!page.text.includes("\u0001"), "no marker survives into the text");
 });
+
+test("extractPage honours ARIA landmarks when there is no main element", () => {
+  // The Node.js API docs shape: sidebar and content are divs marked
+  // only with landmark roles. The sidebar text must not be indexed
+  // into every page, but its links are how the crawler discovers the
+  // rest of the tree, so they are still returned.
+  const page = extractPage(
+    `<html><head><title>Buffer</title></head><body>` +
+      `<div role=navigation id=column2><ul>` +
+      `<li><a href=crypto.html>Crypto</a></li>` +
+      `<li><a href=buffer.html>Buffer</a></li></ul></div>` +
+      `<div id=column1><header><div id=gtoc>Table of contents ` +
+      `<a href=buffer.html#blob>Class: Blob</a>` +
+      `<a href=buffer.json>View as JSON</a></div></header>` +
+      `<div role=main id=apicontent><h2 id=buffer>Buffer</h2>` +
+      `<p>Buffer objects represent a fixed-length sequence of bytes.</p>` +
+      `<p>See <a href=fs.html>File system</a> for reading files.</p>` +
+      `</div></div></body></html>`,
+    "https://nodejs.org/api/buffer.html",
+  );
+  assert.ok(page.text.includes("fixed-length sequence of bytes"), page.text);
+  assert.ok(!page.text.includes("Crypto"), page.text);
+  assert.ok(!page.text.includes("Table of contents"), page.text);
+  assert.deepEqual(page.headings.split("\n"), ["Buffer"]);
+  assert.ok(page.links.includes("https://nodejs.org/api/crypto.html"), page.links.join(","));
+  assert.ok(page.links.includes("https://nodejs.org/api/fs.html"), page.links.join(","));
+  assert.ok(!page.links.some((l) => l.endsWith(".json")), page.links.join(","));
+  assert.equal(page.sections[0]?.id, "buffer");
+  assert.ok(page.text.slice(page.sections[0]?.offset).startsWith("Buffer"));
+});
+
+test("extractPage strips landmark-role boilerplate inside the body fallback", () => {
+  const page = extractPage(
+    `<body><div role="banner">Site banner words</div>` +
+      `<div role="complementary">Related links words</div>` +
+      `<p>Real documentation content about streams and buffers.</p>` +
+      `<div role="contentinfo">Footer words</div></body>`,
+    "https://example.com/docs/",
+  );
+  assert.ok(page.text.includes("Real documentation content"), page.text);
+  assert.ok(!page.text.includes("banner"), page.text);
+  assert.ok(!page.text.includes("Related"), page.text);
+  assert.ok(!page.text.includes("Footer"), page.text);
+});
+
+test("tokenize is stable across repeats, including CJK pair terms", () => {
+  // Surface descriptions are memoised; a cached terms array must not
+  // accumulate the CJK pair term on every repeat.
+  const first = tokenize("中文搜索 promises useEffect");
+  const second = tokenize("中文搜索 promises useEffect");
+  assert.deepEqual(second, first);
+  const third = tokenize("中");
+  assert.deepEqual(third, ["中"]);
+});

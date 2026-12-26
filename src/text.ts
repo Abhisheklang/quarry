@@ -597,13 +597,36 @@ function findClose(
   return null;
 }
 
+// ARIA landmark roles that carry the same boilerplate as the nav,
+// header, footer and aside elements. Some documentation sites (the
+// Node.js API docs among them) mark navigation up only this way:
+// a div with role="navigation" for the sidebar and a div with
+// role="main" for the content, with no main or nav element at all.
+// Ignoring the roles indexed the full sidebar and table of contents
+// into every page, so every page matched every module name and a
+// query like "buffer -crypto" returned nothing.
+const STRIPPED_ROLES = new Set([
+  "navigation", "banner", "contentinfo", "complementary",
+]);
+
+function hasRole(tag: Tag, roles: Set<string>): boolean {
+  if (!/role/i.test(tag.attrs)) return false;
+  const role = parseAttrs(tag.attrs).get("role");
+  if (!role) return false;
+  return role.toLowerCase().split(/\s+/).some((r) => roles.has(r));
+}
+
 // Remove whole elements (script, nav, ...) with their content. Nested
 // elements of the same name are removed as one block, a self-closing
 // element removes only itself, and an unclosed element removes to the
 // end of the input rather than leaking its text into the index.
 // Comments are removed first in scan order, so a "<script>" written
 // inside a comment cannot swallow the content after it.
-function removeElements(html: string, names: Set<string>): string {
+function removeElements(
+  html: string,
+  names: Set<string>,
+  stripRoles?: Set<string>,
+): string {
   let out = "";
   let i = 0;
   while (i < html.length) {
@@ -624,7 +647,10 @@ function removeElements(html: string, names: Set<string>): string {
       i = tag.end;
       continue;
     }
-    if (!tag.closing && names.has(tag.name)) {
+    if (
+      !tag.closing &&
+      (names.has(tag.name) || (stripRoles !== undefined && hasRole(tag, stripRoles)))
+    ) {
       out += html.slice(i, tag.start) + " ";
       // In HTML a self-closing slash on script/style is ignored and the
       // element still runs to its close tag; for the other stripped
@@ -668,6 +694,36 @@ function elementContents(html: string, name: string): string[] {
     if (!tag.closing && (RAW_TEXT_TAGS.has(tag.name) || tag.name === "template")) {
       // A landmark written inside a script string or a template is not
       // page structure.
+      const close = findClose(html, tag);
+      i = close ? close.end : html.length;
+      continue;
+    }
+    i = tag.end;
+  }
+  return contents;
+}
+
+// Inner HTML of every top-level element carrying this ARIA role, in
+// order. The role="main" fallback for pages with no main element.
+function elementContentsByRole(html: string, role: string): string[] {
+  const contents: string[] = [];
+  const wanted = new Set([role]);
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf("<", i);
+    if (lt < 0) break;
+    const tag = parseTag(html, lt);
+    if (!tag) {
+      i = lt + 1;
+      continue;
+    }
+    if (!tag.closing && !tag.selfClosing && hasRole(tag, wanted)) {
+      const close = findClose(html, tag);
+      contents.push(html.slice(tag.end, close ? close.start : html.length));
+      i = close ? close.end : html.length;
+      continue;
+    }
+    if (!tag.closing && (RAW_TEXT_TAGS.has(tag.name) || tag.name === "template")) {
       const close = findClose(html, tag);
       i = close ? close.end : html.length;
       continue;
@@ -740,9 +796,11 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
 
   // Prefer the <main> elements when the page has them (documentation
   // sites do); they skip most navigation and footer boilerplate. Fall
-  // back to <article>, then to <body>, then to the whole document with
-  // the <head> removed so the title is not duplicated into the body.
+  // back to a role="main" landmark, then <article>, then <body>, then
+  // to the whole document with the <head> removed so the title is not
+  // duplicated into the body.
   let bodyParts = elementContents(input, "main");
+  if (bodyParts.length === 0) bodyParts = elementContentsByRole(input, "main");
   if (bodyParts.length === 0) bodyParts = elementContents(input, "article");
   if (bodyParts.length === 0) bodyParts = elementContents(input, "body");
   let body: string;
@@ -751,7 +809,7 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
   } else {
     body = removeElements(input, new Set(["head"]));
   }
-  body = removeElements(body, STRIPPED_ELEMENTS);
+  body = removeElements(body, STRIPPED_ELEMENTS, STRIPPED_ROLES);
 
   // Headings h1 to h6, one per line so the engine can tell where one
   // heading ends and the next begins.
@@ -889,16 +947,29 @@ export function extractPage(html: string, pageUrl: string): ExtractedPage {
   text = text.trimEnd();
   sections.sort((a, b) => a.offset - b.offset);
 
-  // Links come from the extracted body only, never from scripts,
-  // comments or the head, and only web URLs are returned: a
-  // javascript:, data: or mailto: href is not a page to crawl.
+  // Links come from the document body, not only the extracted main
+  // content: navigation links are boilerplate for the index but they
+  // are how the crawler discovers the rest of a documentation tree,
+  // and the allowlist bounds where they can lead. Header and footer
+  // links stay out: they are version pickers and alternate-format
+  // links (the Node.js docs put a "View as JSON" link in the header
+  // of every page, which doubled the crawl's request count). Never
+  // from scripts, comments or the head, and only web URLs are
+  // returned: a javascript:, data: or mailto: href is not a page to
+  // crawl.
+  const linkParts = elementContents(input, "body");
+  const linkSource = removeElements(
+    linkParts.length > 0 ? linkParts.join("\n") : removeElements(input, new Set(["head"])),
+    new Set(["script", "style", "template", "iframe", "object", "math", "header", "footer"]),
+    new Set(["banner", "contentinfo"]),
+  );
   const links: string[] = [];
   {
     let i = 0;
-    while (i < body.length) {
-      const lt = body.indexOf("<", i);
+    while (i < linkSource.length) {
+      const lt = linkSource.indexOf("<", i);
       if (lt < 0) break;
-      const tag = parseTag(body, lt);
+      const tag = parseTag(linkSource, lt);
       if (!tag) {
         i = lt + 1;
         continue;
@@ -1064,7 +1135,32 @@ function partTerms(part: string, out: Set<string>): void {
   }
 }
 
+// Describing a surface form (folding, camel splitting, stemming) is
+// the hot path of indexing and of every snippet and phrase check,
+// and documentation corpora repeat the same words on every page.
+// Memoise by exact surface form; the cache is bounded and simply
+// cleared when full, since a miss only costs a recomputation. The
+// terms array is copied on the way out because callers append to it
+// (the CJK pair term), and a shared array would leak that pair into
+// every later occurrence of the character.
+const DESCRIBE_CACHE_MAX = 50_000;
+const describeCache = new Map<
+  string,
+  { term: string; terms: string[]; stopword: boolean }
+>();
+
 function describeSurface(surface: string): { term: string; terms: string[]; stopword: boolean } {
+  const cached = describeCache.get(surface);
+  if (cached) {
+    return { term: cached.term, terms: [...cached.terms], stopword: cached.stopword };
+  }
+  const described = describeSurfaceUncached(surface);
+  if (describeCache.size >= DESCRIBE_CACHE_MAX) describeCache.clear();
+  describeCache.set(surface, described);
+  return { term: described.term, terms: [...described.terms], stopword: described.stopword };
+}
+
+function describeSurfaceUncached(surface: string): { term: string; terms: string[]; stopword: boolean } {
   const folded = foldWord(surface);
   // Language names written with symbols would otherwise vanish. The
   // scanner only hands these over as standalone tokens, so "abc++" is
