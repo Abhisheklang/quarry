@@ -192,9 +192,6 @@ and macOS.
 
 ## FAQ
 
-**Does Quarry use Google, Algolia or Elasticsearch under the hood?**
-No. There is no search library and no search API anywhere in the stack. The crawler, the inverted index, the BM25 scorer and the results page are all in `src/`, written for this project, running on Node's standard library alone.
-
 **What is BM25?**
 A ranking function used by many search engines. A page scores higher when your query terms appear in it often, but with diminishing returns, so each extra repetition helps less than the one before. Rare terms count for more than common ones, and long documents are normalised so they do not win just by being long. Quarry's implementation is `search()` in `src/engine.ts`; the dashboard shows the vocabulary and document statistics it works from.
 
