@@ -2,10 +2,9 @@
   "name": "quarry",
   "version": "1.0.0",
   "private": true,
-  "description": "A search engine for developer documentation, written in TypeScript. It includes a crawler, an inverted index and BM25 ranking.",
+  "description": "Developer documentation search in TypeScript: crawler, inverted index, BM25 ranking.",
   "license": "MIT",
   "author": "Abhishek Kumar",
-  "homepage": "https://github.com/Abhisheklang/quarry",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Abhisheklang/quarry.git"
