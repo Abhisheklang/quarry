@@ -213,3 +213,7 @@ Yes. Each origin's `robots.txt` is fetched once, following redirects manually an
 ## Licence
 
 MIT, see [LICENSE](LICENSE). The documentation pages Quarry crawls and indexes belong to their respective owners and are not redistributed.
+
+## Contact
+
+AbhishekAI0202@gmail.com
